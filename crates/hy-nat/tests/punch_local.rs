@@ -27,6 +27,42 @@ async fn stun_then_punch_over_loopback() {
 }
 
 #[tokio::test]
+async fn agreeing_stun_servers_do_not_wait_for_an_offline_peer() {
+    let mux = sock().await;
+    let quiet = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut servers = vec![quiet.local_addr().unwrap().to_string()];
+    for _ in 0..2 {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        servers.push(s.local_addr().unwrap().to_string());
+        tokio::spawn(hy_nat::stun::serve(s));
+    }
+    let discover = mux.stun_discover(&servers, Duration::from_secs(6), Family::V4);
+    let addrs = tokio::time::timeout(Duration::from_secs(2), discover).await.unwrap().unwrap();
+    assert_eq!(addrs, [mux.local_addr().unwrap()]);
+}
+
+#[tokio::test]
+async fn duplicated_stun_reply_does_not_hide_late_symmetric_mapping() {
+    let mux = sock().await;
+    let mut servers = vec![];
+    for (port, delay) in [(40001, 0), (40002, 400), (40003, 420)] {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        servers.push(s.local_addr().unwrap().to_string());
+        tokio::spawn(async move {
+            let mut req = [0; 20];
+            let (_, from) = s.recv_from(&mut req).await.unwrap();
+            let mapped = SocketAddr::new(from.ip(), port);
+            let msg = hy_nat::stun::binding_success(req[8..].try_into().unwrap(), mapped);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            s.send_to(&msg, from).await.unwrap();
+            if delay == 0 { s.send_to(&msg, from).await.unwrap(); }
+        });
+    }
+    let results = mux.stun_discover(&servers, Duration::from_secs(2), Family::V4).await.unwrap();
+    assert_eq!(results.iter().map(SocketAddr::port).collect::<Vec<_>>(), [40001, 40002, 40003]);
+}
+
+#[tokio::test]
 async fn salamander_and_caller_sockets_keep_datagram_boundaries() {
     let addr = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
     let cfg = MuxSocketConfig {

@@ -158,8 +158,9 @@ impl MuxSocket {
         Ok(AttemptHandle { id, shared: self.shared.clone(), events: rx })
     }
 
-    /// Discover the public addresses of this socket via STUN. Waits up to
-    /// `timeout` for every server and returns whatever answered.
+    /// Discover the public addresses of this socket via STUN. On a single
+    /// address family, two agreeing mappings allow a short grace period for
+    /// stragglers. Conflicting mappings retain the full discovery budget.
     pub async fn stun_discover(&self, servers: &[String], timeout: Duration, family: crate::Family) -> Result<Vec<SocketAddr>, NatError> {
         if servers.is_empty() {
             return Err(NatError::Config("at least one STUN server is required".into()));
@@ -196,10 +197,16 @@ impl MuxSocket {
         }
         drop(tx);
         let mut out = Vec::new();
+        let single_family = targets.iter().all(|t| t.is_ipv4() == targets[0].is_ipv4());
+        let mut until = deadline;
         while out.len() < targets.len() {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(a)) => out.push(a),
-                _ => break,
+            let Ok(Some(a)) = tokio::time::timeout_at(until, rx.recv()).await else { break };
+            out.push(a);
+            // Keep collecting for symmetric NAT port prediction or dual stack.
+            if a != out[0] {
+                until = deadline;
+            } else if single_family && out.len() == 2 {
+                until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
             }
         }
         {
@@ -282,7 +289,8 @@ async fn read_loop(
 
 fn dispatch(shared: &Mutex<Shared>, from: SocketAddr, pkt: &[u8]) -> bool {
     if let Some((txid, addr)) = stun::parse_binding_success(pkt) {
-        if let Some(tx) = shared.lock().unwrap().stun.get(&txid) {
+        // One observation per destination, even if a reply is duplicated.
+        if let Some(tx) = shared.lock().unwrap().stun.remove(&txid) {
             let _ = tx.try_send(addr);
             return true;
         }
