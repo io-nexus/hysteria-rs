@@ -1,10 +1,12 @@
 //! A proxied TCP connection over one QUIC bidirectional stream.
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+const BATCH: usize = 32;
 
 pub struct ProxyStream {
     pub send: quinn::SendStream,
@@ -23,6 +25,7 @@ impl ProxyStream {
         let (mut reader, mut writer) = tcp.split();
         let upload = async {
             let mut total = 0;
+            let mut queued = 0;
             let mut buf = BytesMut::with_capacity(65536);
             loop {
                 // Split off only the initialized bytes. Small reads can share
@@ -37,20 +40,47 @@ impl ProxyStream {
                 }
                 self.send.write_chunk(buf.split().freeze()).await?;
                 total += n as u64;
+                // Give the packet driver a turn before a hot TCP socket fills
+                // the entire connection send window on a single-thread runtime.
+                queued += n;
+                if queued >= 256 * 1024 {
+                    queued = 0;
+                    tokio::task::yield_now().await;
+                }
             }
         };
         let download = async {
-            let mut buf = vec![0; 65536];
+            // Drain ordered QUIC chunks under one lock, then let TCP gather
+            // them in one write. Never read ahead while TCP is backpressured.
+            let mut chunks = [const { Bytes::new() }; BATCH];
             let mut total = 0;
-            while let Some(n) = self.recv.read(&mut buf).await? {
-                writer.write_all(&buf[..n]).await?;
-                total += n as u64;
+            while let Some(count) = self.recv.read_chunks(&mut chunks).await? {
+                total += write_batch(&mut writer, &chunks[..count]).await?;
+                chunks[..count].fill(Bytes::new());
             }
             writer.shutdown().await?;
             io::Result::Ok(total)
         };
         tokio::try_join!(upload, download)
     }
+}
+
+async fn write_batch(writer: &mut (impl AsyncWrite + Unpin), chunks: &[Bytes]) -> io::Result<u64> {
+    let mut slices = [io::IoSlice::new(&[]); BATCH];
+    for (slot, chunk) in slices.iter_mut().zip(chunks) {
+        *slot = io::IoSlice::new(chunk);
+    }
+    let mut pending = &mut slices[..chunks.len()];
+    let mut total = 0;
+    while !pending.is_empty() {
+        let n = writer.write_vectored(pending).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        total += n as u64;
+        io::IoSlice::advance_slices(&mut pending, n);
+    }
+    Ok(total)
 }
 
 impl AsyncRead for ProxyStream {
@@ -79,4 +109,19 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     tokio::io::copy_bidirectional(a, b).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch_handles_short_writes_across_chunks() {
+        let (mut tx, mut rx) = tokio::io::duplex(3);
+        let parts = [Bytes::from_static(b"ab"), Bytes::from_static(b"cdefgh"), Bytes::from_static(b"i")];
+        let mut out = [0; 9];
+        let (sent, _) = tokio::try_join!(write_batch(&mut tx, &parts), rx.read_exact(&mut out)).unwrap();
+        assert_eq!(sent, 9);
+        assert_eq!(&out, b"abcdefghi");
+    }
 }
