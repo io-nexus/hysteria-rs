@@ -64,6 +64,27 @@ async fn punch_times_out_without_peer() {
 }
 
 #[tokio::test]
+async fn active_endpoint_dispatches_stun_and_drop_resumes_background_reader() {
+    let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let servers = [stun.local_addr().unwrap().to_string()];
+    tokio::spawn(hy_nat::stun::serve(stun));
+    let mux = sock().await;
+    let quic = mux.quic_socket();
+    let mut buf = [0u8; 1500];
+    let mut meta = [quinn::udp::RecvMeta::default()];
+    let discover = || mux.stun_discover(&servers, Duration::from_secs(2), Family::Any);
+    tokio::select! {
+        biased;
+        packet = std::future::poll_fn(|cx| quic.poll_recv(cx, &mut [std::io::IoSliceMut::new(&mut buf)], &mut meta)) => {
+            panic!("control leaked into QUIC: {packet:?}");
+        }
+        result = discover() => assert_eq!(result.unwrap(), [mux.local_addr().unwrap()]),
+    }
+    drop(quic);
+    assert_eq!(discover().await.unwrap(), [mux.local_addr().unwrap()]);
+}
+
+#[tokio::test]
 async fn wrong_nonce_is_not_accepted() {
     let a = sock().await;
     let b = sock().await;
