@@ -163,8 +163,14 @@ impl Bbr {
         limited: bool,
         largest: Option<u64>,
     ) {
-        self.in_flight = in_flight;
         let acked = std::mem::take(&mut self.acked);
+        // Quinn reports the post-ACK flight, then detects losses. Account
+        // for the bytes just delivered so a large ACK batch can't consume
+        // the recovery window. The normal cwnd and pacer still cap sends.
+        self.in_flight = in_flight.saturating_add(acked);
+        if self.recovery_until.is_some() {
+            self.recovery_window = self.recovery_window.max(self.in_flight);
+        }
         if acked == 0 {
             return;
         }
@@ -280,6 +286,25 @@ mod tests {
         assert_eq!(cc.window(), cc.initial_window());
         cc.on_loss(later, later, true, 1452);
         assert_eq!(cc.window(), 4 * 1452);
+    }
+
+    #[test]
+    fn recovery_can_replace_data_delivered_in_the_same_ack_batch() {
+        let start = Instant::now();
+        let mtu = 1200;
+        let mut cc = Bbr::new(start, mtu);
+        let rtt = Duration::from_millis(230);
+        let now = start + rtt;
+        cc.on_sent(32);
+        cc.on_ack(now, start, 28 * mtu, rtt);
+        cc.on_end_acks(now, 4 * mtu, false, Some(28));
+        cc.on_loss(now, start, false, mtu);
+        assert_eq!(cc.window(), 31 * mtu);
+        cc.on_loss(now, start, false, 2 * mtu);
+        assert_eq!(cc.window(), 29 * mtu);
+        cc.on_ack(now, start, 2 * mtu, rtt);
+        cc.on_end_acks(now, 28 * mtu, false, Some(30));
+        assert_eq!(cc.window(), 30 * mtu);
     }
 
     #[test]
