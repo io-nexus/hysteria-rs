@@ -18,7 +18,26 @@ rendezvous server (`apernet/hysteria-realm-server`).
 | `hy-identity` | Persistent server identity (device ID, TLS certificate, random realm name), per-device credentials with revocation, client pairing records that hold references to a local secret store, and passphrase-sealed invites (Argon2id + ChaCha20-Poly1305). |
 | `hy2` | Hysteria 2 client and server on quinn: HTTP/3 authentication, TCP proxy streams, UDP relay over datagrams, certificate pinning, Brutal congestion control. Takes any `quinn::AsyncUdpSocket`. |
 
-More crates follow as the work in [docs/ROADMAP.md](docs/ROADMAP.md) lands.
+| `hy-realm` | Rendezvous HTTP client (register, heartbeat, events, connect), client-side introduction (STUN → connect → punch) and a server runtime that keeps a realm registered across failures and answers punch requests concurrently. |
+| `hy-link` | What applications call: `serve()` a device with its persistent identity, `connect()` to a paired device over direct UDP or Realms with parallel route attempts and safe fallback. |
+| `hysteria-rs` | CLI built on the libraries (`server init/run/add-device/revoke`, `client import/probe/forward`). |
+
+## Pairing in short
+
+```
+# server (once)
+HYSTERIA_RS_REALM_TOKEN=... hysteria-rs server init --rendezvous realm://rendezvous.example.com
+hysteria-rs server add-device --name laptop --allow 127.0.0.1:5900 --out laptop.invite   # prints a passphrase
+hysteria-rs server run
+
+# client (once): deliver laptop.invite and the passphrase through different trusted channels
+HYSTERIA_RS_INVITE_PASSPHRASE=... hysteria-rs client import --invite laptop.invite
+
+# afterwards, any time, from any network
+hysteria-rs client forward laptop --local 127.0.0.1:5901 --remote 127.0.0.1:5900
+```
+
+Secrets are never passed as command-line arguments.
 
 ## Status
 

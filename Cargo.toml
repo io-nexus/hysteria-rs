@@ -5,6 +5,9 @@ members = [
     "crates/hy-nat",
     "crates/hy2",
     "crates/hy-identity",
+    "crates/hy-realm",
+    "crates/hy-link",
+    "crates/hysteria-rs",
 ]
 
 [workspace.package]
@@ -12,7 +15,6 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/io-nexus/hysteria-rs"
-rust-version = "1.80"
 
 [workspace.dependencies]
 hy2-proto = { path = "crates/hy2-proto" }
@@ -43,7 +45,7 @@ futures-util = "0.3"
 url = "2"
 hpack = "0.3"
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 chacha20poly1305 = "0.10"
 argon2 = "0.5"
 base64 = "0.22"

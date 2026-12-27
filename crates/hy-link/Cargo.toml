@@ -1,0 +1,28 @@
+[package]
+name = "hy-link"
+description = "Connect to and serve paired hysteria-rs devices over direct UDP, Hysteria Realms or an application's own signaling channel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hy2.workspace = true
+hy2-proto.workspace = true
+hy-nat.workspace = true
+hy-realm.workspace = true
+hy-identity.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+hex.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+sha2.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "hy-realm"
+description = "Hysteria Realms rendezvous client and server/client punch orchestration, compatible with the official rendezvous server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hy-nat.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+futures-util.workspace = true
+url.workspace = true
+rand.workspace = true
+bytes.workspace = true

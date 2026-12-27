@@ -1,0 +1,167 @@
+//! Serve a device: one UDP socket for direct clients, Realms punching and
+//! QUIC.
+
+use crate::auth::{DeviceAuth, SharedPolicy};
+use hy2::server::PasswordAuth;
+use hy_identity::server::AuthMode;
+use hy_identity::secrets::SecretStore;
+use hy_identity::{DeviceRegistry, ServerIdentity};
+use hy_nat::{Family, MuxSocket, MuxSocketConfig, PunchConfig};
+use hy_realm::{RealmServer, RealmServerConfig, RendezvousClient};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct ServeOptions {
+    /// Local UDP address. Port 0 picks a random port (normal for Realms).
+    pub listen: SocketAddr,
+    /// Register on the rendezvous configured in the identity.
+    pub realm: bool,
+    pub stun_servers: Vec<String>,
+    pub punch_timeout: Duration,
+    pub family: Family,
+    pub host_candidates: bool,
+    pub salamander: Option<String>,
+    /// Allowed targets in shared-password mode.
+    pub shared_allow: Vec<String>,
+    pub quic: hy2::QuicConfig,
+    pub disable_udp: bool,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        ServeOptions {
+            listen: "0.0.0.0:0".parse().unwrap(),
+            realm: true,
+            stun_servers: hy_nat::stun::DEFAULT_SERVERS.iter().map(|s| s.to_string()).collect(),
+            punch_timeout: Duration::from_secs(10),
+            family: Family::Any,
+            host_candidates: true,
+            salamander: None,
+            shared_allow: Vec::new(),
+            quic: hy2::QuicConfig::default(),
+            disable_udp: false,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("identity: {0}")]
+    Identity(#[from] hy_identity::IdentityError),
+    #[error("socket: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("server: {0}")]
+    Hy2(#[from] hy2::Error),
+    #[error("configuration: {0}")]
+    Config(String),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct RuntimeFile {
+    #[serde(default)]
+    realm_session_ref: Option<hy_identity::SecretRef>,
+}
+
+pub struct RunningServer {
+    pub mux: Arc<MuxSocket>,
+    pub server: Arc<hy2::Server>,
+    pub realm: Option<RealmServer>,
+    pub devices: Option<Arc<DeviceRegistry>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RunningServer {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.mux.local_addr()
+    }
+
+    /// Deregister from the rendezvous and stop.
+    pub async fn shutdown(self) {
+        if let Some(r) = self.realm {
+            r.shutdown().await;
+        }
+        self.server.close();
+        self.task.abort();
+    }
+}
+
+fn load_runtime(id: &ServerIdentity) -> Option<String> {
+    let raw = std::fs::read(id.runtime_path()).ok()?;
+    let rt: RuntimeFile = serde_json::from_slice(&raw).ok()?;
+    id.secrets().get(rt.realm_session_ref.as_ref()?).ok().map(|s| s.expose().to_string())
+}
+
+fn store_runtime(id: &ServerIdentity, session: Option<&str>) {
+    let secrets = id.secrets();
+    let old: RuntimeFile = std::fs::read(id.runtime_path()).ok().and_then(|r| serde_json::from_slice(&r).ok()).unwrap_or_default();
+    if let Some(r) = &old.realm_session_ref {
+        let _ = secrets.delete(r);
+    }
+    let rt = RuntimeFile { realm_session_ref: session.and_then(|s| secrets.put(s).ok()) };
+    if let Err(e) = hy_identity::fsutil::write_private_atomic(&id.runtime_path(), &serde_json::to_vec(&rt).unwrap()) {
+        tracing::warn!(error = %e, "could not persist realm session");
+    }
+}
+
+/// Start serving with a persistent identity.
+pub async fn serve(identity: &ServerIdentity, opts: ServeOptions) -> Result<RunningServer, ServeError> {
+    let salamander = opts.salamander.as_deref().map(hy2_proto::salamander::Salamander::new).transpose().map_err(|e| ServeError::Config(e.to_string()))?;
+    let mux = MuxSocket::bind(opts.listen, MuxSocketConfig { salamander, ..Default::default() }).await?;
+    let chain = vec![CertificateDer::from(pem_der(identity.cert_pem(), "CERTIFICATE").ok_or_else(|| ServeError::Config("certificate unreadable".into()))?)];
+    let key = PrivateKeyDer::try_from(pem_der(identity.key_pem().expose(), "PRIVATE KEY").ok_or_else(|| ServeError::Config("key unreadable".into()))?).map_err(|e| ServeError::Config(e.to_string()))?;
+
+    let (authenticator, policy, devices): (Arc<dyn hy2::Authenticator>, Arc<dyn hy2::ConnectPolicy>, _) = match identity.auth_mode() {
+        AuthMode::Devices => {
+            let reg = Arc::new(DeviceRegistry::open(identity.devices_path()));
+            let a = DeviceAuth(reg.clone());
+            (Arc::new(a.clone()), Arc::new(a), Some(reg))
+        }
+        AuthMode::Password => {
+            let pw = identity.shared_password()?.ok_or_else(|| ServeError::Config("password mode without a stored password".into()))?;
+            (Arc::new(PasswordAuth(pw.expose().to_string())), Arc::new(SharedPolicy(opts.shared_allow.clone())), None)
+        }
+    };
+    let mut cfg = hy2::ServerConfig::new(chain, key, authenticator);
+    cfg.policy = policy;
+    cfg.quic = opts.quic.clone();
+    cfg.disable_udp = opts.disable_udp;
+    let server = Arc::new(hy2::Server::with_socket(cfg, mux.quic_socket())?);
+    let s = server.clone();
+    let task = tokio::spawn(async move { s.serve().await });
+
+    let realm = match (opts.realm, identity.realm()) {
+        (true, Some(r)) => {
+            let token = identity.realm_token()?.ok_or_else(|| ServeError::Config("realm token missing".into()))?;
+            let http = if r.scheme == "realm+http" { "http" } else { "https" };
+            let host = if r.host.contains(':') { format!("[{}]", r.host) } else { r.host.clone() };
+            let rv = RendezvousClient::with_base(format!("{http}://{host}:{}", r.port), token.expose()).map_err(|e| ServeError::Config(e.to_string()))?;
+            let rcfg = RealmServerConfig {
+                stun_servers: opts.stun_servers.clone(),
+                punch: PunchConfig { timeout: opts.punch_timeout, family: opts.family, ..Default::default() },
+                host_candidates: opts.host_candidates,
+                previous_session: load_runtime(identity),
+                ..Default::default()
+            };
+            let id2 = identity.clone();
+            Some(RealmServer::start(mux.clone(), rv, r.name.clone(), rcfg, move |s| store_runtime(&id2, s)))
+        }
+        (true, None) => {
+            tracing::info!("no rendezvous configured; serving direct connections only");
+            None
+        }
+        _ => None,
+    };
+    Ok(RunningServer { mux, server, realm, devices, task })
+}
+
+pub(crate) fn pem_der(pem: &str, label: &str) -> Option<Vec<u8>> {
+    use rustls_pki_types::pem::PemObject;
+    match label {
+        "CERTIFICATE" => CertificateDer::from_pem_slice(pem.as_bytes()).ok().map(|c| c.to_vec()),
+        _ => PrivateKeyDer::from_pem_slice(pem.as_bytes()).ok().map(|k| k.secret_der().to_vec()),
+    }
+}

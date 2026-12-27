@@ -1,0 +1,27 @@
+[package]
+name = "hysteria-rs"
+description = "Command line tool for hysteria-rs: pair devices once, then connect through direct UDP or Hysteria Realms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hysteria-rs"
+path = "src/main.rs"
+
+[dependencies]
+hy2.workspace = true
+hy-nat.workspace = true
+hy-realm.workspace = true
+hy-identity.workspace = true
+hy-link.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true

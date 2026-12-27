@@ -303,12 +303,9 @@ impl AsyncUdpSocket for QuicSide {
                     meta[count] = m;
                     count += 1;
                 }
-                Poll::Ready(None) => {
-                    if count > 0 {
-                        break;
-                    }
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "mux socket closed")));
-                }
+                // The reader stopped (runtime shutting down); behave like an
+                // idle socket instead of failing the endpoint loudly.
+                Poll::Ready(None) => break,
                 Poll::Pending => break,
             }
         }
