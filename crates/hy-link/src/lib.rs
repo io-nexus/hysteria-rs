@@ -18,5 +18,5 @@ pub mod client;
 pub mod server;
 pub mod signaling;
 
-pub use client::{connect, Connected, LinkError, RouteKind, RouteMode, Target};
+pub use client::{connect, connect_until, Connected, LinkError, RouteKind, RouteMode, Target};
 pub use server::{serve, RunningServer, ServeOptions};

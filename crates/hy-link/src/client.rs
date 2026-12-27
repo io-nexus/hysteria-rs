@@ -135,6 +135,8 @@ pub enum LinkError {
     Network(Vec<Attempt>),
     #[error("no route configured for this pairing in the requested mode")]
     NoRoute,
+    #[error("cancelled")]
+    Cancelled,
     #[error("configuration: {0}")]
     Config(String),
 }
@@ -243,6 +245,15 @@ pub async fn connect(t: &Target, mode: RouteMode) -> Result<Connected, LinkError
         return Err(LinkError::NoRoute);
     }
     race(futs).await
+}
+
+/// Like [`connect`], but stops as soon as `cancel` completes (for example
+/// when the user presses Cancel). All sockets of the attempt are released.
+pub async fn connect_until(t: &Target, mode: RouteMode, cancel: impl std::future::Future<Output = ()>) -> Result<Connected, LinkError> {
+    tokio::select! {
+        r = connect(t, mode) => r,
+        _ = cancel => Err(LinkError::Cancelled),
+    }
 }
 
 /// Run route attempts in parallel. First success wins; a trust or

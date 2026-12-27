@@ -1,6 +1,6 @@
 //! Server side: keep a realm registered and answer punch requests.
 
-use crate::client::{PunchEvent, RendezvousClient, RendezvousError};
+use crate::client::{Event, PunchEvent, RendezvousClient, RendezvousError};
 use crate::connect::gather;
 use hy_nat::{punch, MuxSocket, PunchConfig};
 use std::net::SocketAddr;
@@ -77,11 +77,21 @@ struct Inner {
     addrs: Mutex<(Option<Instant>, Vec<SocketAddr>)>,
     hook: SessionHook,
     counters: Counters,
+    /// Asks the event loop to drop its stream and reconnect.
+    reconnect: tokio::sync::Notify,
+    /// Asks the session loop to start a fresh session.
+    refresh: tokio::sync::Notify,
+    /// Last time anything arrived on the event stream.
+    last_event: Mutex<Instant>,
 }
 
 enum SessionEnd {
     Invalid,
     Lost,
+    /// Start a fresh session (after a network change). The rendezvous
+    /// cannot tell that our old event stream died; releasing the session
+    /// makes it drop that stream so no punch request is sent into it.
+    Refresh,
 }
 
 fn fatal(e: &RendezvousError) -> bool {
@@ -93,7 +103,7 @@ impl RealmServer {
     /// each new session ID (to persist it) and with `None` once released.
     pub fn start(sock: Arc<MuxSocket>, rv: RendezvousClient, realm: String, cfg: RealmServerConfig, on_session: impl Fn(Option<&str>) + Send + Sync + 'static) -> RealmServer {
         let (tx, rx) = watch::channel(RealmStatus::Starting);
-        let inner = Arc::new(Inner { sock, rv, realm, cfg, status: tx, session: Mutex::new(None), addrs: Mutex::new((None, Vec::new())), hook: Arc::new(on_session), counters: Counters::default() });
+        let inner = Arc::new(Inner { sock, rv, realm, cfg, status: tx, session: Mutex::new(None), addrs: Mutex::new((None, Vec::new())), hook: Arc::new(on_session), counters: Counters::default(), reconnect: tokio::sync::Notify::new(), refresh: tokio::sync::Notify::new(), last_event: Mutex::new(Instant::now()) });
         let task = tokio::spawn(inner.clone().run());
         RealmServer { status: rx, task, inner }
     }
@@ -162,11 +172,20 @@ impl Inner {
                     (self.hook)(Some(&r.session_id));
                     tracing::info!(addresses = ?addrs, ttl = r.ttl, "realm registered");
                     self.set(RealmStatus::Registered { addresses: addrs.clone() });
-                    let end = self.clone().run_session(r.session_id, r.ttl, addrs).await;
+                    let end = self.clone().run_session(r.session_id.clone(), r.ttl, addrs).await;
                     *self.session.lock().unwrap() = None;
                     match end {
                         SessionEnd::Invalid => tracing::warn!("realm session no longer valid; registering again"),
                         SessionEnd::Lost => tracing::warn!("realm session lost; registering again"),
+                        SessionEnd::Refresh => {
+                            tracing::info!("network changed; starting a fresh realm session");
+                            if let Err(e) = self.rv.deregister(&self.realm, &r.session_id).await {
+                                tracing::debug!(error = %e, "deregister before refresh failed");
+                                previous = Some(r.session_id.clone());
+                            }
+                            (self.hook)(None);
+                            continue;
+                        }
                     }
                     self.set(RealmStatus::Retrying { reason: "session lost".into() });
                 }
@@ -239,7 +258,10 @@ impl Inner {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         let mut last_ok = Instant::now();
         let end = loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.refresh.notified() => break SessionEnd::Refresh,
+            }
             if events.is_finished() {
                 break SessionEnd::Invalid;
             }
@@ -249,7 +271,12 @@ impl Inner {
                 Err(_) => published.clone(),
             };
             let changed = current != published;
+            if changed {
+                tracing::info!(old = ?published, new = ?current, "public address changed");
+                break SessionEnd::Refresh;
+            }
             let strs: Vec<String> = current.iter().map(|a| a.to_string()).collect();
+            let sent_at = Instant::now();
             match self.rv.heartbeat(&self.realm, &session, changed.then_some(&strs[..])).await {
                 Ok(_) => {
                     last_ok = Instant::now();
@@ -257,6 +284,20 @@ impl Inner {
                         tracing::info!(addresses = ?current, "published new realm addresses");
                         published = current.clone();
                         self.set(RealmStatus::Registered { addresses: current });
+                        // A new public address usually means our TCP
+                        // connections died silently; reopen the stream.
+                        self.reconnect.notify_one();
+                    } else {
+                        // The rendezvous echoes every heartbeat on the event
+                        // stream. No echo means the stream is dead.
+                        let me = self.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            if *me.last_event.lock().unwrap() < sent_at {
+                                tracing::warn!("realm event stream silent after heartbeat; starting a fresh session");
+                                me.refresh.notify_one();
+                            }
+                        });
                     }
                 }
                 Err(e) if e.status() == Some(401) => break SessionEnd::Invalid,
@@ -280,11 +321,22 @@ impl Inner {
                 Ok(mut stream) => {
                     backoff = Duration::from_secs(1);
                     last_ok = Instant::now();
+                    *self.last_event.lock().unwrap() = Instant::now();
                     loop {
-                        match stream.next().await {
+                        let ev = tokio::select! {
+                            ev = stream.next_event() => ev,
+                            _ = self.reconnect.notified() => {
+                                tracing::debug!("reopening realm event stream");
+                                break;
+                            }
+                        };
+                        match ev {
                             Ok(Some(ev)) => {
                                 last_ok = Instant::now();
-                                tokio::spawn(self.clone().respond(session.clone(), ev));
+                                *self.last_event.lock().unwrap() = Instant::now();
+                                if let Event::Punch(p) = ev {
+                                    tokio::spawn(self.clone().respond(session.clone(), p));
+                                }
                             }
                             Ok(None) => break,
                             Err(e) => {
@@ -293,6 +345,9 @@ impl Inner {
                             }
                         }
                     }
+                    // Reconnect promptly after a requested or clean end.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
                 }
                 Err(e) if e.status() == Some(401) => return,
                 Err(e) => {

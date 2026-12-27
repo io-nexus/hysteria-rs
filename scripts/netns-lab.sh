@@ -39,6 +39,8 @@ link() { # link nsA ifA nsB ifB  (temporary names avoid clashes in the root name
 nat() { # nat ns wanif lanif mode
   local ns=$1 wan=$2 lan=$3 mode=${4:-cone}
   nsx "$ns" sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+  # Keep a secondary address when the primary is removed (address change tests).
+  nsx "$ns" sh -c "echo 1 > /proc/sys/net/ipv4/conf/$wan/promote_secondaries"
   if [ "$mode" = symmetric ]; then
     nsx "$ns" iptables -t nat -A POSTROUTING -o "$wan" -j MASQUERADE --random-fully
   else
@@ -83,6 +85,11 @@ up() {
   nsx hy-b ip route add default via 10.2.0.1
 
   nat hy-natA wan0 lan0 "$mode"
+  # The two LANs behind natA can reach each other (a home router with two
+  # LAN segments). natA does NOT hairpin: traffic from a LAN to natA's own
+  # public address is not translated back inside.
+  nsx hy-natA iptables -A FORWARD -i lan0 -o lan1 -j ACCEPT
+  nsx hy-natA iptables -A FORWARD -i lan1 -o lan0 -j ACCEPT
   nsx hy-natA iptables -A FORWARD -i lan1 -o wan0 -j ACCEPT
   nsx hy-natA iptables -A FORWARD -i wan0 -o lan1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
   nat hy-natB wan0 lan0 "$mode"

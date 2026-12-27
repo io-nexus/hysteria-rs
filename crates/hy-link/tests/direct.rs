@@ -89,3 +89,20 @@ async fn unreachable_direct_address_is_a_network_error() {
     assert!(matches!(e, LinkError::Network(ref v) if v.len() == 1), "{e}");
     assert!(start.elapsed() < std::time::Duration::from_secs(15));
 }
+
+#[tokio::test]
+async fn cancellation_stops_a_pending_attempt() {
+    let sdir = tempfile::tempdir().unwrap();
+    let id = ServerIdentity::load_or_create(sdir.path(), &InitOptions::default()).unwrap();
+    // 192.0.2.1 (TEST-NET-1) never answers.
+    let (t, _) = pair(&id, tempfile::tempdir().unwrap().path(), "a", vec![], "192.0.2.1:443".into());
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let _ = tx.send(());
+    });
+    let start = std::time::Instant::now();
+    let e = hy_link::connect_until(&t, RouteMode::Direct, async { let _ = rx.await; }).await.err().unwrap();
+    assert!(matches!(e, LinkError::Cancelled));
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}

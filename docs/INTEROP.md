@@ -55,3 +55,40 @@ Run: `sudo scripts/netns-lab.sh up && sudo -E HYGO=... RVGO=... scripts/e2e-real
 Forced-Realms runs (`--route realms`) never fall back to another route; a
 success therefore means the hole punch worked. No TCP relay exists in this
 code base.
+
+## Restarts, network changes and failures (step 3, 2026-12-27)
+
+Same emulated two-NAT lab, `scripts/e2e-realms.sh all`, server heartbeat
+set to 3 s to keep the run short (the default follows the rendezvous TTL,
+30 s with the official server). Every row is one run; "failed as expected"
+rows check that the failure is reported at the right stage.
+
+| Scenario | Result | What was checked |
+|---|---|---|
+| restart/graceful | pass | SIGTERM, restart, same device ID and certificate, client reconnects with the original pairing, re-registered in 0.3 s |
+| restart/after-crash | pass | SIGKILL leaves the session on the rendezvous (409 `realm_taken`); the persisted session ID releases it, re-registered in 0.3 s instead of waiting up to the 60 s TTL |
+| netchange/server-public-ip | pass | server NAT changes public IP; detected on the next heartbeat, fresh session published, client connects to the new address |
+| netchange/client-public-ip | pass | client NAT changes public IP; client simply rediscovers and connects |
+| rendezvous-down | pass | client fails at stage `rendezvous`; server keeps retrying and re-registers on its own when the rendezvous returns |
+| udp-blocked/all-udp | pass | fails at stage `stun` |
+| udp-blocked/to-peer | pass | STUN works, punch times out: stage `punch` |
+| handshake-timeout | pass | punch packets pass but full-size QUIC packets are dropped: stage `quic` |
+| fallback/auto-mode | pass | rendezvous down, server also has a public address: auto mode uses the direct route and reports the Realms failure |
+| fallback/forced-realms | pass | same setup with `--route realms`: fails, never falls back |
+| trust/rotated-cert | pass | server certificate rotated: client refuses (no fallback, no downgrade); a new invite is refused on import without `--allow-cert-change`; after an explicit update it connects |
+| same-nat (no hairpin) | pass | two hosts behind one NAT that does not hairpin: works through the host candidate |
+| same-nat, public candidates only | expected failure | without host candidates it fails like the official client |
+| symmetric NAT on both sides | expected failure | `MASQUERADE --random-fully` on both NATs: punch times out, matching the upstream compatibility table |
+
+A change of network found two problems that are now handled:
+
+1. After the server's public address changes, its old event stream to the
+   rendezvous is dead, but the rendezvous cannot tell and keeps handing it
+   punch requests. The server now starts a fresh session (deregister and
+   register) when its public address changes, and also when a heartbeat is
+   not echoed on the event stream.
+2. Pooled HTTP connections can be dead after a change; rendezvous requests
+   now always use a fresh connection.
+
+Error messages from the rendezvous client no longer contain request URLs,
+because the URL path holds the realm name.

@@ -87,6 +87,10 @@ enum ServerCmd {
         /// Allowed targets in password mode ("host:port", "*:port", "*").
         #[arg(long = "allow")]
         allow: Vec<String>,
+        /// Rendezvous heartbeat (and public address refresh) interval;
+        /// default is half the session TTL the rendezvous announces.
+        #[arg(long)]
+        heartbeat_secs: Option<u64>,
     },
     /// Authorise a new client device and write a sealed invite for it.
     AddDevice {
@@ -365,9 +369,9 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
             }
             Ok(())
         }
-        ServerCmd::Run { listen, no_realm, stun, no_host_candidates, obfs_file, allow } => {
+        ServerCmd::Run { listen, no_realm, stun, no_host_candidates, obfs_file, allow, heartbeat_secs } => {
             let id = ServerIdentity::load(&dir)?;
-            let mut opts = ServeOptions { listen: *listen, realm: !no_realm, host_candidates: !no_host_candidates, shared_allow: allow.clone(), ..Default::default() };
+            let mut opts = ServeOptions { listen: *listen, realm: !no_realm, host_candidates: !no_host_candidates, shared_allow: allow.clone(), heartbeat_interval: heartbeat_secs.map(Duration::from_secs), ..Default::default() };
             if !stun.is_empty() {
                 opts.stun_servers = stun.clone();
             }

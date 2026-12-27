@@ -29,6 +29,7 @@ pub struct ServeOptions {
     pub shared_allow: Vec<String>,
     pub quic: hy2::QuicConfig,
     pub disable_udp: bool,
+    pub heartbeat_interval: Option<Duration>,
 }
 
 impl Default for ServeOptions {
@@ -44,6 +45,7 @@ impl Default for ServeOptions {
             shared_allow: Vec::new(),
             quic: hy2::QuicConfig::default(),
             disable_udp: false,
+            heartbeat_interval: None,
         }
     }
 }
@@ -144,6 +146,7 @@ pub async fn serve(identity: &ServerIdentity, opts: ServeOptions) -> Result<Runn
                 punch: PunchConfig { timeout: opts.punch_timeout, family: opts.family, ..Default::default() },
                 host_candidates: opts.host_candidates,
                 previous_session: load_runtime(identity),
+                heartbeat_interval: opts.heartbeat_interval,
                 ..Default::default()
             };
             let id2 = identity.clone();

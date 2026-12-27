@@ -101,7 +101,9 @@ impl RendezvousClient {
         let http = reqwest::Client::builder()
             .use_preconfigured_tls(tls_config())
             .connect_timeout(Duration::from_secs(10))
-            .pool_idle_timeout(Duration::from_secs(30))
+            // Requests are rare; a pooled connection may be dead after a
+            // network change, so always open a fresh one.
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| RendezvousError::Transport(e.to_string()))?;
         Ok(RendezvousClient { base: base.trim_end_matches('/').to_string(), token: token.into(), http })
@@ -116,7 +118,9 @@ impl RendezvousClient {
     }
 
     async fn send(&self, rb: reqwest::RequestBuilder, bearer: &str, expect: u16, timeout: Duration) -> Result<reqwest::Response, RendezvousError> {
-        let resp = rb.bearer_auth(bearer).timeout(timeout).send().await.map_err(|e| RendezvousError::Transport(describe(&e)))?;
+        // without_url(): the URL contains the realm name, keep it out of
+        // error messages and logs.
+        let resp = rb.bearer_auth(bearer).timeout(timeout).send().await.map_err(|e| RendezvousError::Transport(describe(&e.without_url())))?;
         let status = resp.status().as_u16();
         if status != expect {
             let body = resp.bytes().await.ok().and_then(|b| serde_json::from_slice::<ErrorBody>(&b[..b.len().min(64 * 1024)]).ok()).unwrap_or_default();
@@ -126,7 +130,7 @@ impl RendezvousClient {
     }
 
     async fn json<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T, RendezvousError> {
-        let b = resp.bytes().await.map_err(|e| RendezvousError::Transport(e.to_string()))?;
+        let b = resp.bytes().await.map_err(|e| RendezvousError::Transport(describe(&e.without_url())))?;
         serde_json::from_slice(&b).map_err(|e| RendezvousError::Decode(e.to_string()))
     }
 
@@ -185,15 +189,27 @@ pub struct EventStream {
     buf: Vec<u8>,
 }
 
+/// An event from the rendezvous.
+#[derive(Debug, Clone)]
+pub enum Event {
+    Punch(PunchEvent),
+    /// Echo of a successful heartbeat; proves the stream is alive.
+    HeartbeatAck,
+    Other(String),
+}
+
 impl EventStream {
-    /// The next `punch` event. Other event types (such as `heartbeat_ack`)
-    /// are skipped. Returns `Ok(None)` when the stream ends.
-    pub async fn next(&mut self) -> Result<Option<PunchEvent>, RendezvousError> {
+    /// The next event. Returns `Ok(None)` when the stream ends.
+    pub async fn next_event(&mut self) -> Result<Option<Event>, RendezvousError> {
         loop {
-            while let Some(end) = find_event_end(&self.buf) {
+            if let Some(end) = find_event_end(&self.buf) {
                 let raw: Vec<u8> = self.buf.drain(..end.0 + end.1).collect();
-                if let Some(ev) = parse_event(&raw[..end.0])? {
-                    return Ok(Some(ev));
+                let (name, data) = split_event(&raw[..end.0]);
+                match name.as_str() {
+                    "" if data.is_empty() => continue,
+                    "punch" => return serde_json::from_str(&data).map(|e| Some(Event::Punch(e))).map_err(|e| RendezvousError::Decode(e.to_string())),
+                    "heartbeat_ack" => return Ok(Some(Event::HeartbeatAck)),
+                    _ => return Ok(Some(Event::Other(name))),
                 }
             }
             match self.inner.next().await {
@@ -203,7 +219,20 @@ impl EventStream {
                         return Err(RendezvousError::Decode("event too large".into()));
                     }
                 }
-                Some(Err(e)) => return Err(RendezvousError::Transport(describe(&e))),
+                Some(Err(e)) => return Err(RendezvousError::Transport(describe(&e.without_url()))),
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+impl EventStream {
+    /// The next `punch` event, skipping other event types.
+    pub async fn next(&mut self) -> Result<Option<PunchEvent>, RendezvousError> {
+        loop {
+            match self.next_event().await? {
+                Some(Event::Punch(p)) => return Ok(Some(p)),
+                Some(_) => continue,
                 None => return Ok(None),
             }
         }
@@ -223,7 +252,16 @@ fn find_event_end(b: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+#[cfg(test)]
 fn parse_event(raw: &[u8]) -> Result<Option<PunchEvent>, RendezvousError> {
+    let (name, data) = split_event(raw);
+    if name != "punch" {
+        return Ok(None);
+    }
+    serde_json::from_str(&data).map(Some).map_err(|e| RendezvousError::Decode(e.to_string()))
+}
+
+fn split_event(raw: &[u8]) -> (String, String) {
     let text = String::from_utf8_lossy(raw);
     let mut name = String::new();
     let mut data = String::new();
@@ -244,10 +282,7 @@ fn parse_event(raw: &[u8]) -> Result<Option<PunchEvent>, RendezvousError> {
             _ => {}
         }
     }
-    if name != "punch" {
-        return Ok(None);
-    }
-    serde_json::from_str(&data).map(Some).map_err(|e| RendezvousError::Decode(e.to_string()))
+    (name, data)
 }
 
 #[cfg(test)]
