@@ -1,7 +1,8 @@
 //! Congestion control: BBR by default, switched to Hysteria's "Brutal"
 //! fixed-rate sender once both sides agreed on a bandwidth.
 
-use quinn::congestion::{BbrConfig, Controller, ControllerFactory};
+use crate::bbr::Bbr;
+use quinn::congestion::{Controller, ControllerFactory};
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -29,12 +30,11 @@ impl CongestionHandle {
 
 pub struct Factory {
     pub handle: CongestionHandle,
-    bbr: Arc<BbrConfig>,
 }
 
 impl Factory {
     pub fn new(handle: CongestionHandle) -> Arc<Self> {
-        Arc::new(Factory { handle, bbr: Arc::new(BbrConfig::default()) })
+        Arc::new(Factory { handle })
     }
 }
 
@@ -42,7 +42,7 @@ impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
         Box::new(Switch {
             handle: self.handle.clone(),
-            bbr: self.bbr.clone().build(now, mtu),
+            bbr: Bbr::new(now, mtu.into()),
             mtu: mtu as u64,
             rtt: Duration::ZERO,
             slots: [Slot::default(); SLOTS],
@@ -59,9 +59,10 @@ struct Slot {
     losses: u64,
 }
 
+#[derive(Clone)]
 struct Switch {
     handle: CongestionHandle,
-    bbr: Box<dyn Controller>,
+    bbr: Bbr,
     mtu: u64,
     rtt: Duration,
     slots: [Slot; SLOTS],
@@ -86,15 +87,15 @@ impl Switch {
 }
 
 impl Controller for Switch {
-    fn on_sent(&mut self, now: Instant, bytes: u64, pn: u64) {
-        self.bbr.on_sent(now, bytes, pn)
+    fn on_sent(&mut self, _: Instant, _: u64, pn: u64) {
+        self.bbr.on_sent(pn)
     }
-    fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: &quinn_proto::RttEstimator) {
+    fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, _: bool, rtt: &quinn_proto::RttEstimator) {
         if self.handle.brutal_rate() != 0 {
             self.rtt = rtt.get();
             self.record(now, 1, 0);
         }
-        self.bbr.on_ack(now, sent, bytes, app_limited, rtt)
+        self.bbr.on_ack(now, sent, bytes, rtt.get())
     }
     fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, largest: Option<u64>) {
         self.bbr.on_end_acks(now, in_flight, app_limited, largest)
@@ -103,7 +104,7 @@ impl Controller for Switch {
         if self.handle.brutal_rate() != 0 && lost != 0 {
             self.record(now, 0, lost.div_ceil(self.mtu.max(1)));
         }
-        self.bbr.on_congestion_event(now, sent, persistent, lost)
+        self.bbr.on_loss(now, sent, persistent, lost)
     }
     fn on_mtu_update(&mut self, mtu: u16) {
         self.mtu = mtu as u64;
@@ -120,7 +121,7 @@ impl Controller for Switch {
         ((bps as f64 * self.rtt.as_secs_f64() * WINDOW_MULTIPLIER / self.ack_rate) as u64).max(self.mtu)
     }
     fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(Switch { handle: self.handle.clone(), bbr: self.bbr.clone_box(), mtu: self.mtu, rtt: self.rtt, slots: self.slots, ack_rate: self.ack_rate, epoch: self.epoch })
+        Box::new(self.clone())
     }
     fn initial_window(&self) -> u64 {
         self.bbr.initial_window()

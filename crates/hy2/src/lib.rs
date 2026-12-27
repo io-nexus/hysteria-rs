@@ -6,6 +6,7 @@
 //! any [`quinn::AsyncUdpSocket`], so they can run on a socket that was just
 //! hole-punched (see the `hy-nat` crate).
 
+mod bbr;
 pub mod client;
 pub mod congestion;
 pub mod h3;
