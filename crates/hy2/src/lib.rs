@@ -18,6 +18,7 @@ pub mod tls;
 pub mod udp;
 
 pub use client::{Client, ClientConfig, HandshakeInfo};
+pub use quinn::ConnectionStats;
 pub use server::{AllowAll, Authenticator, ConnectPolicy, Server, ServerConfig};
 pub use stream::ProxyStream;
 pub use tls::ServerVerify;

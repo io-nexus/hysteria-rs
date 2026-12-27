@@ -148,6 +148,21 @@ async fn userpass_identities() {
 }
 
 #[tokio::test]
+async fn stats_only_cover_authenticated_live_connections() {
+    let (server, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
+    let config = |password: &str| ClientConfig::new("x", ServerVerify::Pin(pin), password);
+    assert!(Client::connect(addr, &config("wrong")).await.is_err());
+    assert!(server.sessions().stats().is_empty());
+    let client = Client::connect(addr, &config("pw")).await.unwrap();
+    let stats: Vec<hy2::ConnectionStats> = server.sessions().stats();
+    assert_eq!(stats.len(), 1);
+    assert!(stats[0].udp_tx.bytes > 0 && stats[0].udp_rx.bytes > 0);
+    assert_eq!(server.sessions().disconnect("user"), 1);
+    assert!(server.sessions().stats().is_empty());
+    client.close();
+}
+
+#[tokio::test]
 async fn dial_failure_is_reported() {
     let (_srv, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
     let client = Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin(pin), "pw")).await.unwrap();

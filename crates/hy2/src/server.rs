@@ -129,6 +129,14 @@ impl Sessions {
         m.keys().cloned().collect()
     }
 
+    /// Per-connection transport counters for live, authenticated sessions.
+    /// The snapshot carries neither credentials nor peer addresses. Order is
+    /// unspecified and may change between calls as sessions join and leave.
+    pub fn stats(&self) -> Vec<quinn::ConnectionStats> {
+        let active: Vec<_> = self.by_id.lock().unwrap().values().flatten().cloned().collect();
+        active.iter().filter(|c| c.close_reason().is_none()).map(|c| c.stats()).collect()
+    }
+
     /// Close every connection of `id`. Returns how many were closed.
     pub fn disconnect(&self, id: &str) -> usize {
         let v = self.by_id.lock().unwrap().remove(id).unwrap_or_default();
