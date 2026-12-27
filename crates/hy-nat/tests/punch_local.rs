@@ -27,6 +27,34 @@ async fn stun_then_punch_over_loopback() {
 }
 
 #[tokio::test]
+async fn salamander_and_caller_sockets_keep_datagram_boundaries() {
+    let addr = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    let cfg = MuxSocketConfig {
+        salamander: Some(hy2_proto::salamander::Salamander::new("test-only").unwrap()),
+        ..Default::default()
+    };
+    let a = MuxSocket::bind(addr, cfg.clone()).await.unwrap();
+    let b = MuxSocket::from_tokio(tokio::net::UdpSocket::bind(addr).await.unwrap(), cfg);
+    let (tx, rx) = (a.quic_socket(), b.quic_socket());
+    assert_eq!(tx.max_transmit_segments(), 1);
+    assert_eq!(rx.max_receive_segments(), 1);
+    let mut poller = tx.clone().create_io_poller();
+    for size in [1200, 17] {
+        let data = vec![42; size];
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await.unwrap();
+        tx.try_send(&quinn::udp::Transmit {
+            destination: b.local_addr().unwrap(), contents: &data, segment_size: None, ecn: None, src_ip: None,
+        }).unwrap();
+        let mut buf = [0u8; 1500];
+        let mut meta = [quinn::udp::RecvMeta::default()];
+        let received = std::future::poll_fn(|cx| rx.poll_recv(cx, &mut [std::io::IoSliceMut::new(&mut buf)], &mut meta));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), received).await.unwrap().unwrap(), 1);
+        assert_eq!((meta[0].len, meta[0].stride), (size, size));
+        assert_eq!(&buf[..size], data.as_slice());
+    }
+}
+
+#[tokio::test]
 async fn punch_times_out_without_peer() {
     let a = sock().await;
     let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();

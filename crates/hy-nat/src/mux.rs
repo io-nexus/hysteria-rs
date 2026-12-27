@@ -3,7 +3,8 @@
 use crate::punch::{self, DecodedMetadata, PunchPacketType};
 use crate::{stun, unmap, NatError};
 use hy2_proto::salamander::Salamander;
-use quinn::udp::{RecvMeta, Transmit};
+use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
+use tokio::io::Interest;
 use quinn::{AsyncUdpSocket, UdpPoller};
 use std::collections::HashMap;
 use std::fmt;
@@ -49,10 +50,11 @@ struct Shared {
 /// [`MuxSocket::quic_socket`].
 pub struct MuxSocket {
     io: Arc<UdpSocket>,
+    native: Option<Arc<UdpSocketState>>,
     v6: bool,
     salamander: Option<Salamander>,
     shared: Arc<Mutex<Shared>>,
-    quic_rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+    quic_rx: Mutex<mpsc::Receiver<(Vec<u8>, RecvMeta)>>,
     next_id: std::sync::atomic::AtomicU64,
     reader: JoinHandle<()>,
 }
@@ -85,20 +87,39 @@ impl Drop for AttemptHandle {
 impl MuxSocket {
     /// Bind a new UDP socket.
     pub async fn bind(addr: SocketAddr, config: MuxSocketConfig) -> io::Result<Arc<Self>> {
-        let sock = crate::bind_udp(addr)?;
+        let mut sock = crate::bind_udp(addr)?;
+        // Salamander frames must be transformed one datagram at a time.
+        let native = if config.salamander.is_none() {
+            match UdpSocketState::new((&sock).into()) {
+                Ok(state) => Some(Arc::new(state)),
+                Err(error) => {
+                    // A partially configured socket might have GRO enabled.
+                    // Never pass it to recv_from, which cannot recover strides.
+                    tracing::debug!(%error, "falling back to ordinary UDP");
+                    drop(sock);
+                    sock = crate::bind_udp(addr)?;
+                    None
+                }
+            }
+        } else { None };
         sock.set_nonblocking(true)?;
-        Ok(Self::from_tokio(UdpSocket::from_std(sock)?, config))
+        Ok(Self::start(UdpSocket::from_std(sock)?, config, native))
     }
 
     /// Wrap an existing socket. Must be called inside a Tokio runtime.
     pub fn from_tokio(sock: UdpSocket, config: MuxSocketConfig) -> Arc<Self> {
+        Self::start(sock, config, None)
+    }
+
+    fn start(sock: UdpSocket, config: MuxSocketConfig, native: Option<Arc<UdpSocketState>>) -> Arc<Self> {
         let io = Arc::new(sock);
         let v6 = io.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
         let (qtx, qrx) = mpsc::channel(if config.quic_queue == 0 { 4096 } else { config.quic_queue });
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let reader = tokio::spawn(read_loop(io.clone(), shared.clone(), qtx));
+        let reader = tokio::spawn(read_loop(io.clone(), native.clone(), shared.clone(), qtx));
         Arc::new(MuxSocket {
             io,
+            native,
             v6,
             salamander: config.salamander,
             shared,
@@ -198,10 +219,23 @@ impl MuxSocket {
     }
 }
 
-async fn read_loop(io: Arc<UdpSocket>, shared: Arc<Mutex<Shared>>, qtx: mpsc::Sender<(Vec<u8>, SocketAddr)>) {
+async fn receive(io: &UdpSocket, native: Option<&UdpSocketState>, buf: &mut [u8]) -> io::Result<RecvMeta> {
+    let mut meta = RecvMeta::default();
+    if let Some(state) = native {
+        io.async_io(Interest::READABLE, || {
+            state.recv(io.into(), &mut [IoSliceMut::new(buf)], std::slice::from_mut(&mut meta))
+        }).await?;
+    } else {
+        (meta.len, meta.addr) = io.recv_from(buf).await?;
+        meta.stride = meta.len;
+    }
+    Ok(meta)
+}
+
+async fn read_loop(io: Arc<UdpSocket>, native: Option<Arc<UdpSocketState>>, shared: Arc<Mutex<Shared>>, qtx: mpsc::Sender<(Vec<u8>, RecvMeta)>) {
     let mut buf = vec![0u8; 65536];
     loop {
-        let (n, from) = match io.recv_from(&mut buf).await {
+        let mut meta = match receive(&io, native.as_deref(), &mut buf).await {
             Ok(v) => v,
             Err(e) => {
                 // ICMP port unreachable etc. surface as errors on some
@@ -214,32 +248,42 @@ async fn read_loop(io: Arc<UdpSocket>, shared: Arc<Mutex<Shared>>, qtx: mpsc::Se
                 continue;
             }
         };
-        let from = unmap(from);
-        let pkt = &buf[..n];
-        if stun::is_message(pkt) {
-            if let Some((txid, addr)) = stun::parse_binding_success(pkt) {
-                let tx = shared.lock().unwrap().stun.get(&txid).cloned();
-                if let Some(tx) = tx {
-                    let _ = tx.try_send(addr);
-                    continue;
-                }
-            }
-            // A STUN-looking packet nobody waits for: fall through to QUIC,
-            // which drops what it can't parse.
-        }
-        if n >= punch::MIN_WIRE_LEN && n <= punch::MAX_WIRE_LEN {
-            let hit = {
-                let s = shared.lock().unwrap();
-                s.attempts.values().find_map(|a| punch::decode(pkt, &a.meta).map(|t| (t, a.tx.clone())))
-            };
-            if let Some((packet_type, tx)) = hit {
-                let _ = tx.try_send(PunchEvent { from, packet_type });
-                continue;
+        meta.addr = unmap(meta.addr);
+        for pkt in buf[..meta.len].chunks(meta.stride.max(1)) {
+            if dispatch(&shared, meta.addr, pkt) { continue; }
+            meta.len = pkt.len();
+            meta.stride = pkt.len();
+            if qtx.try_send((pkt.to_vec(), meta)).is_err() && qtx.is_closed() {
+                return;
             }
         }
-        if qtx.try_send((pkt.to_vec(), from)).is_err() && qtx.is_closed() {
-            return;
+    }
+}
+
+fn dispatch(shared: &Mutex<Shared>, from: SocketAddr, pkt: &[u8]) -> bool {
+    if let Some((txid, addr)) = stun::parse_binding_success(pkt) {
+        if let Some(tx) = shared.lock().unwrap().stun.get(&txid) {
+            let _ = tx.try_send(addr);
+            return true;
         }
+    }
+    if (punch::MIN_WIRE_LEN..=punch::MAX_WIRE_LEN).contains(&pkt.len()) {
+        let s = shared.lock().unwrap();
+        for attempt in s.attempts.values() {
+            if let Some(packet_type) = punch::decode(pkt, &attempt.meta) {
+                let _ = attempt.tx.try_send(PunchEvent { from, packet_type });
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl QuicSide {
+    fn send_batch(&self, state: &UdpSocketState, t: &Transmit, destination: SocketAddr) -> io::Result<()> {
+        self.0.io.try_io(Interest::WRITABLE, || {
+            state.send((&*self.0.io).into(), &Transmit { destination, ..*t })
+        })
     }
 }
 
@@ -262,6 +306,9 @@ impl AsyncUdpSocket for QuicSide {
 
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
         let dst = self.0.map_dst(t.destination);
+        if let Some(state) = &self.0.native {
+            return self.send_batch(state, t, dst);
+        }
         let res = match &self.0.salamander {
             Some(s) => self.0.io.try_send_to(&s.obfuscate(t.contents), dst),
             None => self.0.io.try_send_to(t.contents, dst),
@@ -283,7 +330,7 @@ impl AsyncUdpSocket for QuicSide {
         let mut count = 0;
         while count < bufs.len().min(meta.len()) {
             match rx.poll_recv(cx) {
-                Poll::Ready(Some((pkt, from))) => {
+                Poll::Ready(Some((pkt, mut m))) => {
                     let len = match &self.0.salamander {
                         Some(s) => match s.deobfuscate(&pkt, &mut bufs[count]) {
                             Some(n) => n,
@@ -297,8 +344,6 @@ impl AsyncUdpSocket for QuicSide {
                             pkt.len()
                         }
                     };
-                    let mut m = RecvMeta::default();
-                    m.addr = from;
                     m.len = len;
                     m.stride = len;
                     meta[count] = m;
@@ -321,7 +366,11 @@ impl AsyncUdpSocket for QuicSide {
         self.0.io.local_addr()
     }
 
+    fn max_transmit_segments(&self) -> usize {
+        self.0.native.as_ref().map_or(1, |s| s.max_gso_segments())
+    }
+
     fn may_fragment(&self) -> bool {
-        true
+        self.0.native.as_ref().is_none_or(|s| s.may_fragment())
     }
 }
