@@ -108,6 +108,23 @@ async fn relay_keeps_reverse_direction_open_after_fin() {
 }
 
 #[tokio::test]
+async fn pipelined_prefix_arrives_once_and_dial_errors_still_surface() {
+    let (_srv, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
+    let client = Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin(pin), "pw")).await.unwrap();
+    let target = echo_tcp().await.to_string();
+    let prefix = [0x24; 4096];
+    let mut stream = client.tcp_with_prefix(&target, &prefix).await.unwrap();
+    stream.write_all(b"tail").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut received = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut received)).await.unwrap().unwrap();
+    assert_eq!(received, [prefix.as_slice(), b"tail"].concat());
+    assert!(matches!(client.tcp_with_prefix(&target, &[0; 4097]).await, Err(hy2::Error::Protocol(_))));
+    let err = client.tcp_with_prefix("127.0.0.1:1", b"hello").await.err().unwrap();
+    assert_eq!(err.stage(), Stage::Dial);
+}
+
+#[tokio::test]
 async fn wrong_password_is_rejected_like_a_web_server() {
     let (_srv, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
     let err = Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin(pin), "nope")).await.err().unwrap();

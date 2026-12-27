@@ -146,8 +146,20 @@ impl Client {
 
     /// Open a proxied TCP connection to `addr` ("host:port").
     pub async fn tcp(&self, addr: &str) -> Result<ProxyStream, Error> {
+        self.tcp_with_prefix(addr, &[]).await
+    }
+
+    /// Pipeline a small client-first payload (e.g. TLS ClientHello) behind the
+    /// TCP request on an already authenticated connection. We still consume
+    /// the dial response before returning. Never replay the prefix on error.
+    pub async fn tcp_with_prefix(&self, addr: &str, prefix: &[u8]) -> Result<ProxyStream, Error> {
+        if prefix.len() > 4096 {
+            return Err(Error::Protocol("TCP prefix exceeds 4096 bytes".into()));
+        }
         let (mut send, mut recv) = self.conn.open_bi().await.map_err(|e| Error::Closed(e.to_string()))?;
-        send.write_all(&tcp::encode_request(addr)).await.map_err(|e| Error::Closed(e.to_string()))?;
+        let mut request = tcp::encode_request(addr);
+        request.extend_from_slice(prefix);
+        send.write_all(&request).await.map_err(|e| Error::Closed(e.to_string()))?;
         let (ok, msg) = tcp::io::read_response(&mut recv).await.map_err(|e| Error::Closed(e.to_string()))?;
         if !ok {
             return Err(Error::Dial(msg));
