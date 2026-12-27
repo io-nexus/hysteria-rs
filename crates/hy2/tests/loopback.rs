@@ -1,0 +1,106 @@
+use hy2::server::{PasswordAuth, UserPassAuth};
+use hy2::{Client, ClientConfig, Server, ServerConfig, ServerVerify, Stage};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn cert() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, [u8; 32]) {
+    let ss = hy2::tls::generate_self_signed(&["hysteria-rs.test".into()]).unwrap();
+    let pin = hy2::tls::cert_sha256(&ss.cert_der);
+    (vec![CertificateDer::from(ss.cert_der)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ss.key_der)), pin)
+}
+
+async fn start(auth: Arc<dyn hy2::Authenticator>) -> (Arc<Server>, SocketAddr, [u8; 32]) {
+    let (chain, key, pin) = cert();
+    let srv = Arc::new(Server::bind(ServerConfig::new(chain, key, auth), "127.0.0.1:0".parse().unwrap()).await.unwrap());
+    let addr = srv.local_addr().unwrap();
+    let s = srv.clone();
+    tokio::spawn(async move { s.serve().await });
+    (srv, addr, pin)
+}
+
+async fn echo_tcp() -> SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    a
+}
+
+async fn echo_udp() -> SocketAddr {
+    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let a = s.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65536];
+        loop {
+            let (n, from) = s.recv_from(&mut buf).await.unwrap();
+            s.send_to(&buf[..n], from).await.unwrap();
+        }
+    });
+    a
+}
+
+#[tokio::test]
+async fn tcp_and_udp_roundtrip() {
+    let (_srv, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
+    let echo = echo_tcp().await;
+    let uecho = echo_udp().await;
+    let client = Client::connect(addr, &ClientConfig::new("anything", ServerVerify::Pin(pin), "pw")).await.unwrap();
+    assert!(client.info().udp_enabled);
+
+    let mut s = client.tcp(&echo.to_string()).await.unwrap();
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7) as u8).collect();
+    s.write_all(&data).await.unwrap();
+    let mut back = vec![0u8; data.len()];
+    s.read_exact(&mut back).await.unwrap();
+    assert_eq!(back, data);
+
+    let mut u = client.udp().unwrap();
+    for size in [10usize, 1000, 3000] {
+        let payload = vec![size as u8; size];
+        u.send(&payload, &uecho.to_string()).unwrap();
+        let (got, from) = tokio::time::timeout(std::time::Duration::from_secs(5), u.recv()).await.unwrap().unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(from, uecho.to_string());
+    }
+}
+
+#[tokio::test]
+async fn wrong_password_is_rejected_like_a_web_server() {
+    let (_srv, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
+    let err = Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin(pin), "nope")).await.err().unwrap();
+    assert!(matches!(err, hy2::Error::Auth(404)), "{err}");
+    assert_eq!(err.stage(), Stage::Auth);
+}
+
+#[tokio::test]
+async fn wrong_certificate_pin_is_rejected() {
+    let (_srv, addr, _pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
+    let err = Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin([7u8; 32]), "pw")).await.err().unwrap();
+    assert_eq!(err.stage(), Stage::Tls, "{err}");
+}
+
+#[tokio::test]
+async fn userpass_identities() {
+    let users = HashMap::from([("alice".to_string(), "a1".to_string()), ("bob".to_string(), "b2".to_string())]);
+    let (_srv, addr, pin) = start(Arc::new(UserPassAuth(users))).await;
+    assert!(Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin(pin), "Alice:a1")).await.is_ok());
+    assert!(Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin(pin), "bob:a1")).await.is_err());
+}
+
+#[tokio::test]
+async fn dial_failure_is_reported() {
+    let (_srv, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
+    let client = Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin(pin), "pw")).await.unwrap();
+    let err = client.tcp("127.0.0.1:1").await.err().unwrap();
+    assert_eq!(err.stage(), Stage::Dial, "{err}");
+}

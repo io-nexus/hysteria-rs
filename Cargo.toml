@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hy2-proto",
+    "crates/hy-nat",
+    "crates/hy2",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/io-nexus/hysteria-rs"
+rust-version = "1.80"
+
+[workspace.dependencies]
+hy2-proto = { path = "crates/hy2-proto" }
+hy-nat = { path = "crates/hy-nat" }
+hy-realm = { path = "crates/hy-realm" }
+hy-identity = { path = "crates/hy-identity" }
+hy2 = { path = "crates/hy2" }
+hy-link = { path = "crates/hy-link" }
+
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+rand = "0.8"
+hex = "0.4"
+sha2 = "0.10"
+blake2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging", "tls12"] }
+rustls-pki-types = "1"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots-no-provider", "http2"] }
+webpki-roots = "0.26"
+futures-util = "0.3"
+url = "2"
+hpack = "0.3"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+base64 = "0.22"
+fs4 = { version = "0.13", features = ["sync"] }
+tempfile = "3"
+directories = "6"

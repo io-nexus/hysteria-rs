@@ -1,0 +1,18 @@
+[package]
+name = "hy-nat"
+description = "STUN discovery, UDP hole punching compatible with Hysteria Realms, and a demultiplexing UDP socket that QUIC can keep using after the punch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hy2-proto.workspace = true
+tokio.workspace = true
+rand.workspace = true
+hex.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+quinn.workspace = true

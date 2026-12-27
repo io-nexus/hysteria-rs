@@ -1,0 +1,31 @@
+[package]
+name = "hy2"
+description = "Hysteria 2 client and server on quinn, interoperable with the official Go implementation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hy2-proto.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+rand.workspace = true
+hex.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+quinn.workspace = true
+quinn-proto = { version = "0.11", default-features = false }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true
+hpack.workspace = true
+rcgen.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }
+tracing-subscriber.workspace = true
+sha2.workspace = true
+rand.workspace = true
+hex.workspace = true
