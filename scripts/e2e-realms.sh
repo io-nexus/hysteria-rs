@@ -299,8 +299,77 @@ sc_symmetric() { # both NATs map every destination to a random port
   "$HERE/scripts/netns-lab.sh" up >&2
 }
 
+sc_devices() {
+  rs_server_init; rs_server_start || return
+  rm -rf "$W/cliB" "$W/cliC"
+  local outB; outB=$(nsx hy-a "$HYRS" --state-dir "$W/srv" server add-device --name phone --allow 127.0.0.1:17000 "${STUN[@]}" --out "$W/invB.txt" 2>&1 >"$W/passB.txt")
+  local idB; idB=$(echo "$outB" | grep -o 'c-[0-9a-f]*' | head -1)
+  nsx hy-b env HYSTERIA_RS_INVITE_PASSPHRASE="$(cat "$W/passB.txt")" "$HYRS" --state-dir "$W/cliB" client import --invite "$W/invB.txt" >&2
+  local idA; idA=$(nsx hy-a "$HYRS" --state-dir "$W/srv" server devices | awk '/laptop/{print $1}')
+  # A and B transfer at the same time; each must get exactly its own bytes back.
+  local ja jb
+  probe laptop --route realms > "$W/pa.json" &
+  local pa=$!
+  PROBE_DIR=cliB nsx hy-b "$HYRS" --state-dir "$W/cliB" --log warn client probe phone --remote 127.0.0.1:17000 --bytes 4194304 --json --route realms > "$W/pb.json" 2>/dev/null &
+  local pb=$!
+  wait $pa $pb
+  check_probe "devices/concurrent-A" "$(cat "$W/pa.json")"
+  check_probe "devices/concurrent-B" "$(cat "$W/pb.json")"
+  # Unauthorised target: B may only reach 127.0.0.1:17000.
+  bg echo3 hy-a "$HYRS" echo-server --listen 127.0.0.1:17003
+  sleep 0.3
+  local j; j=$(nsx hy-b "$HYRS" --state-dir "$W/cliB" --log warn client probe phone --remote 127.0.0.1:17003 --json --route realms 2>&1)
+  if echo "$j" | grep -q "target not allowed"; then result PASS devices/target-not-allowed "server refused 127.0.0.1:17003 for $idB"; else result FAIL devices/target-not-allowed "$(echo "$j" | tail -1 | head -c 300)"; fi
+  stop echo3
+  # A keeps a forwarded connection open, then A is revoked.
+  bg fwdA hy-b "$HYRS" --state-dir "$W/cli" --log warn client forward laptop --local 127.0.0.1:17200 --remote 127.0.0.1:17000 --route realms
+  sleep 1
+  local live; live=$(nsx hy-b python3 - "$idA" "$HERE" "$W" <<'PY'
+import socket,sys,time,subprocess
+s=socket.create_connection(("127.0.0.1",17200),timeout=5)
+s.sendall(b"ping"); assert s.recv(4)==b"ping"
+w=sys.argv[3]
+subprocess.run(["ip","netns","exec","hy-a",sys.argv[2]+"/target/release/hysteria-rs","--state-dir",w+"/srv","server","revoke",sys.argv[1]],check=True,capture_output=True)
+t=time.time()
+s.settimeout(1)
+closed=False
+while time.time()-t<6:
+    try:
+        s.sendall(b"x")
+        d=s.recv(10)
+        if not d: closed=True; break
+    except Exception:
+        closed=True; break
+    time.sleep(0.2)
+print(f"closed after {time.time()-t:.1f}s" if closed else "still open")
+PY
+)
+  [[ $live == closed* ]] && result PASS devices/revoke-cuts-open-connection "A's forwarded TCP stream $live" || result FAIL devices/revoke-cuts-open-connection "$live"
+  stop fwdA
+  expect_fail devices/revoked-A-rejected "rejected our credential" "$(probe laptop --route realms)"
+  check_probe "devices/B-unaffected-by-A-revocation" "$(nsx hy-b "$HYRS" --state-dir "$W/cliB" --log warn client probe phone --remote 127.0.0.1:17000 --bytes 4194304 --json --route realms 2>/dev/null)"
+  # Wrong secret for a valid device ID.
+  cp -r "$W/cliB" "$W/cliC"
+  local ref; ref=$(python3 -c 'import json,sys,glob; r=json.load(open(glob.glob(sys.argv[1]+"/peers/*.json")[0])); print(r["auth_ref"].split(":")[1])' "$W/cliC/client")
+  python3 - "$W/cliC/client/secrets/$ref.secret" <<'PY'
+import sys
+p=sys.argv[1]; v=open(p).read(); i,s=v.split(":",1)
+open(p,"w").write(i+":"+("0" if s[0]!="0" else "1")+s[1:])
+PY
+  expect_fail devices/wrong-secret-rejected "rejected our credential" "$(nsx hy-b "$HYRS" --state-dir "$W/cliC" --log warn client probe phone --remote 127.0.0.1:17000 --json --route realms 2>/dev/null)"
+  # The official client with a revoked device credential.
+  nsx hy-a "$HYRS" --state-dir "$W/srv" server export-official --name gocli2 --allow 127.0.0.1:17000 "${STUN[@]}" --tcp-forward 127.0.0.1:17101=127.0.0.1:17000 --out "$W/go-client2.yaml" 2>"$W/exp.log"
+  local idG; idG=$(grep -o 'c-[0-9a-f]*' "$W/exp.log" | head -1)
+  nsx hy-a "$HYRS" --state-dir "$W/srv" server revoke "$idG" >&2
+  bg goc2 hy-b "$HYGO" client -c "$W/go-client2.yaml" --disable-update-check
+  sleep 4
+  if grep -q "authentication error" "$W/goc2.log"; then result PASS devices/official-client-revoked-rejected "official client: $(grep -o 'authentication error[^"]*' "$W/goc2.log" | head -1)"; else result FAIL devices/official-client-revoked-rejected "$(tail -2 "$W/goc2.log" | tr '\n' ' ' | head -c 300)"; fi
+  stop goc2
+  stop rsrv
+}
+
 scenarios=("$@")
-[ "${scenarios[0]:-all}" = all ] && scenarios=(no_tcp_path rust_rust go_client_rust_server rust_client_go_server direct_public restart netchange rendezvous_down udp_blocked fallback trust same_nat symmetric)
+[ "${scenarios[0]:-all}" = all ] && scenarios=(no_tcp_path rust_rust go_client_rust_server rust_client_go_server direct_public restart netchange rendezvous_down udp_blocked fallback trust same_nat devices symmetric)
 infra
 for s in "${scenarios[@]}"; do
   log "scenario $s"

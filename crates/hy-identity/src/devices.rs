@@ -159,6 +159,11 @@ impl DeviceRegistry {
         self.current().into_iter().find(|d| d.id == id && d.revoked_at.is_none() && ct_eq(d.secret_sha256.as_bytes(), want.as_bytes())).map(|d| d.id)
     }
 
+    /// Is `id` a known device that has not been revoked?
+    pub fn is_active(&self, id: &str) -> bool {
+        self.current().iter().any(|d| d.id == id && d.revoked_at.is_none())
+    }
+
     /// May device `id` reach `target`?
     pub fn allows(&self, id: &str, target: &str) -> bool {
         self.current().iter().any(|d| d.id == id && d.revoked_at.is_none() && target_allowed(&d.allow, target))

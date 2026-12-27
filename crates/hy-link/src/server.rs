@@ -134,6 +134,22 @@ pub async fn serve(identity: &ServerIdentity, opts: ServeOptions) -> Result<Runn
     let server = Arc::new(hy2::Server::with_socket(cfg, mux.quic_socket())?);
     let s = server.clone();
     let task = tokio::spawn(async move { s.serve().await });
+    if let Some(reg) = &devices {
+        // Cut off connections of devices revoked while connected.
+        let (reg, sessions) = (reg.clone(), server.sessions().clone());
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                t.tick().await;
+                for id in sessions.identities() {
+                    if !reg.is_active(&id) {
+                        let n = sessions.disconnect(&id);
+                        tracing::info!(device = %id, connections = n, "device revoked; closed its connections");
+                    }
+                }
+            }
+        });
+    }
 
     let realm = match (opts.realm, identity.realm()) {
         (true, Some(r)) => {

@@ -64,8 +64,12 @@ async fn paired_direct_connection_revocation_and_allow_list() {
     let err = ca.client.tcp(&target_denied).await.err().unwrap();
     assert!(matches!(err, hy2::Error::Dial(_)), "{err}");
 
-    // Revoke A: its new connections fail as unauthorised, B keeps working.
+    // Revoke A: its open connection is closed, its new connections fail as
+    // unauthorised, B keeps working.
     DeviceRegistry::open(id.devices_path()).revoke(&a_id).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), ca.client.closed()).await.expect("revoked connection closed");
+    let mut s = cb.client.tcp(&target_ok).await.unwrap();
+    s.write_all(b"still-b").await.unwrap();
     let e = hy_link::connect(&a, RouteMode::Auto).await.err().unwrap();
     assert!(matches!(e, LinkError::Unauthorized(_)), "{e}");
     assert!(hy_link::connect(&b, RouteMode::Direct).await.is_ok());

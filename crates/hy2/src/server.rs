@@ -104,10 +104,47 @@ impl ServerConfig {
     }
 }
 
+/// Authenticated connections by identity, so that an identity can be cut
+/// off (for example after its credential is revoked).
+#[derive(Default)]
+pub struct Sessions {
+    by_id: Mutex<HashMap<String, Vec<quinn::Connection>>>,
+}
+
+impl Sessions {
+    fn add(&self, id: &str, c: quinn::Connection) {
+        let mut m = self.by_id.lock().unwrap();
+        let v = m.entry(id.to_string()).or_default();
+        v.retain(|c| c.close_reason().is_none());
+        v.push(c);
+    }
+
+    /// Identities with at least one open connection.
+    pub fn identities(&self) -> Vec<String> {
+        let mut m = self.by_id.lock().unwrap();
+        m.retain(|_, v| {
+            v.retain(|c| c.close_reason().is_none());
+            !v.is_empty()
+        });
+        m.keys().cloned().collect()
+    }
+
+    /// Close every connection of `id`. Returns how many were closed.
+    pub fn disconnect(&self, id: &str) -> usize {
+        let v = self.by_id.lock().unwrap().remove(id).unwrap_or_default();
+        let n = v.iter().filter(|c| c.close_reason().is_none()).count();
+        for c in v {
+            c.close(0x107u32.into(), b"");
+        }
+        n
+    }
+}
+
 pub struct Server {
     endpoint: quinn::Endpoint,
     crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
     cfg: Arc<ServerConfig>,
+    sessions: Arc<Sessions>,
 }
 
 impl Server {
@@ -124,11 +161,15 @@ impl Server {
         base.transport_config(Arc::new(cfg.quic.transport(CongestionHandle::default())));
         let runtime = quinn::default_runtime().ok_or_else(|| Error::Connect("no async runtime".into()))?;
         let endpoint = quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(base), socket, runtime)?;
-        Ok(Server { endpoint, crypto, cfg: Arc::new(cfg) })
+        Ok(Server { endpoint, crypto, cfg: Arc::new(cfg), sessions: Default::default() })
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.endpoint.local_addr()
+    }
+
+    pub fn sessions(&self) -> &Arc<Sessions> {
+        &self.sessions
     }
 
     /// Accept and serve connections until the endpoint closes.
@@ -138,11 +179,12 @@ impl Server {
             let mut sc = quinn::ServerConfig::with_crypto(self.crypto.clone());
             sc.transport_config(Arc::new(self.cfg.quic.transport(cc.clone())));
             let cfg = self.cfg.clone();
+            let sessions = self.sessions.clone();
             match incoming.accept_with(Arc::new(sc)) {
                 Ok(connecting) => {
                     tokio::spawn(async move {
                         match connecting.await {
-                            Ok(conn) => handle_conn(conn, cfg, cc).await,
+                            Ok(conn) => handle_conn(conn, cfg, cc, sessions).await,
                             Err(e) => tracing::debug!(error = %e, "handshake failed"),
                         }
                     });
@@ -159,16 +201,17 @@ impl Server {
 
 struct ConnState {
     conn: quinn::Connection,
+    sessions: Arc<Sessions>,
     cfg: Arc<ServerConfig>,
     cc: CongestionHandle,
     id: OnceLock<String>,
     auth_lock: tokio::sync::Mutex<()>,
 }
 
-async fn handle_conn(conn: quinn::Connection, cfg: Arc<ServerConfig>, cc: CongestionHandle) {
+async fn handle_conn(conn: quinn::Connection, cfg: Arc<ServerConfig>, cc: CongestionHandle, sessions: Arc<Sessions>) {
     let remote = conn.remote_address();
     tracing::debug!(%remote, "QUIC connection established");
-    let st = Arc::new(ConnState { conn: conn.clone(), cfg, cc, id: OnceLock::new(), auth_lock: Default::default() });
+    let st = Arc::new(ConnState { conn: conn.clone(), sessions, cfg, cc, id: OnceLock::new(), auth_lock: Default::default() });
 
     // Our control stream; it must stay open for the life of the connection.
     let control = async {
@@ -261,6 +304,7 @@ async fn handle_http(st: &Arc<ConnState>, headers: &[(String, String)], mut send
                     }
                     st.cc.set_brutal(tx);
                     tracing::info!(remote = %st.conn.remote_address(), id = %id, tx_bps = tx, "client authenticated");
+                    st.sessions.add(&id, st.conn.clone());
                     let _ = st.id.set(id);
                     if !st.cfg.disable_udp {
                         tokio::spawn(serve_udp(st.clone()));

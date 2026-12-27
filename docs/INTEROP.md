@@ -92,3 +92,20 @@ A change of network found two problems that are now handled:
 
 Error messages from the rendezvous client no longer contain request URLs,
 because the URL path holds the realm name.
+
+## Device authorisation and revocation (step 4, 2026-12-27)
+
+| Scenario | Result | What was checked |
+|---|---|---|
+| devices/concurrent-A and -B | pass | two client devices behind the same NAT transfer 4 MiB each at the same time through the same server socket; each gets its own bytes back (SHA-256 per client) |
+| devices/target-not-allowed | pass | device B asks for a target outside its allow list; the server answers "target not allowed" |
+| devices/revoke-cuts-open-connection | pass | revoking device A from another process closes A's open connection within about a second |
+| devices/revoked-A-rejected | pass | A's new connections fail with an authentication error (no fallback) |
+| devices/B-unaffected | pass | B still connects and transfers after A was revoked |
+| devices/wrong-secret | pass | a valid device ID with a wrong secret is rejected |
+| devices/official-client-revoked | pass | the official Go client using a revoked device credential gets `authentication error, HTTP status code: 404` |
+
+Device credentials are `<device-id>:<secret>`, the official `userpass`
+format, so official clients use them unchanged. In shared-password mode
+(`server init --auth password`) every client uses the same secret: there is
+no way to revoke one device, and the allow list applies to all clients.

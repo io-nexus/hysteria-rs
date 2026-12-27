@@ -39,6 +39,16 @@ hysteria-rs client forward laptop --local 127.0.0.1:5901 --remote 127.0.0.1:5900
 
 Secrets are never passed as command-line arguments.
 
+## Authentication modes
+
+- **Devices (default)**: each client gets its own credential
+  (`<device-id>:<secret>`, the official `userpass` format) and its own list
+  of reachable targets. `server revoke <id>` refuses its new connections and
+  closes its open ones; other devices are not affected.
+- **Password**: one shared password, compatible with the official
+  `auth.type: password`. Revoking means changing the password for everyone;
+  it is not device-level authentication.
+
 ## Status
 
 See [docs/INTEROP.md](docs/INTEROP.md) for what has been tested against the
