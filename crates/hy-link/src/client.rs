@@ -299,18 +299,17 @@ async fn select_all<F: std::future::Future + Unpin>(futs: Vec<F>) -> (F::Output,
     SelectAll { inner: Some(futs) }.await
 }
 
-#[allow(dead_code)]
 pub(crate) fn fail_net(route: RouteKind, stage: &str, error: String) -> Fail {
     Fail::Net(Attempt { route, stage: stage.into(), error })
 }
 
+pub(crate) use Fail as RouteFail;
 
-#[allow(dead_code)]
+
 pub(crate) fn classify_hy2(route: RouteKind, e: hy2::Error) -> Fail {
     classify(route, e)
 }
 
-#[allow(dead_code)]
 pub(crate) async fn new_socket(t: &Target) -> Result<Arc<MuxSocket>, Fail> {
     new_mux(t, t.family == Family::V6).await
 }

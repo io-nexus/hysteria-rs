@@ -77,6 +77,12 @@ pub struct RunningServer {
 }
 
 impl RunningServer {
+    /// A responder for hole punching over the application's own channel,
+    /// on this server's socket.
+    pub fn signal_responder(&self, device_id: &str, stun_servers: Vec<String>) -> crate::signaling::Responder {
+        crate::signaling::Responder::new(self.mux.clone(), device_id, stun_servers)
+    }
+
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.mux.local_addr()
     }

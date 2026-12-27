@@ -109,3 +109,11 @@ Device credentials are `<device-id>:<secret>`, the official `userpass`
 format, so official clients use them unchanged. In shared-password mode
 (`server init --auth password`) every client uses the same secret: there is
 no way to revoke one device, and the allow list applies to all clients.
+
+## Existing-connection signaling (step 5, 2026-12-27)
+
+| Scenario | Result | What was checked |
+|---|---|---|
+| signaling/existing-channel | pass | no rendezvous running; offer and answer exchanged over a toy TCP relay standing in for an application's own channel; punch through both NATs; 4 MiB SHA-256 equal; the channel is still usable afterwards |
+| unit: replay, stale, wrong device | pass | `crates/hy-link/tests/signaling.rs` |
+| unit: failure keeps the channel, foreign answers ignored | pass | same file |

@@ -368,8 +368,31 @@ PY
   stop rsrv
 }
 
+sc_signaling() { # existing application channel instead of a rendezvous
+  local SIG=${SIG:-$HERE/target/release/examples/signaling}
+  stop rv  # no rendezvous anywhere in this scenario
+  rm -rf "$W/srv" "$W/cli"
+  nsx hy-a "$HYRS" --state-dir "$W/srv" server init >&2
+  nsx hy-a "$HYRS" --state-dir "$W/srv" server add-device --name laptop --allow 127.0.0.1:17000 --stun 198.51.100.10:3478 --out "$W/inv.txt" > "$W/pass.txt"
+  nsx hy-b env HYSTERIA_RS_INVITE_PASSPHRASE="$(cat "$W/pass.txt")" "$HYRS" --state-dir "$W/cli" client import --invite "$W/inv.txt" >&2
+  local dev; dev=$(nsx hy-b "$HYRS" --state-dir "$W/cli" client list | awk '{print $1}')
+  local room; room=room-$(head -c8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  bg sigrelay hy-rv env HYSIG_ROOM="$room" "$SIG" relay 198.51.100.10:7000
+  sleep 0.3
+  bg sigsrv hy-a env HYSIG_ROOM="$room" "$SIG" server "$W/srv/server" 198.51.100.10:7000 198.51.100.10:3478
+  sleep 1
+  local j; j=$(nsx hy-b env HYSIG_ROOM="$room" "$SIG" client "$W/cli/client" "$dev" 198.51.100.10:7000 127.0.0.1:17000 2>"$W/sigc.err")
+  if echo "$j" | grep -q '"ok":true' && echo "$j" | grep -q '"route":"signaling"'; then
+    result PASS "signaling/existing-channel (no rendezvous running)" "$(echo "$j" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"peer={d["peer"]} connect={d["connect_ms"]}ms 4MiB sha256 ok; local={d["local_candidates"]}")')"
+  else
+    result FAIL "signaling/existing-channel" "$j $(tail -2 "$W/sigc.err" | tr '\n' ' ' | head -c 300)"
+  fi
+  stop sigsrv; stop sigrelay
+  bg rv hy-rv env HYSTERIA_REALM_TOKEN="$TOKEN" HYSTERIA_REALM_LISTEN=198.51.100.10:8080 "$RVGO"
+}
+
 scenarios=("$@")
-[ "${scenarios[0]:-all}" = all ] && scenarios=(no_tcp_path rust_rust go_client_rust_server rust_client_go_server direct_public restart netchange rendezvous_down udp_blocked fallback trust same_nat devices symmetric)
+[ "${scenarios[0]:-all}" = all ] && scenarios=(no_tcp_path rust_rust go_client_rust_server rust_client_go_server direct_public restart netchange rendezvous_down udp_blocked fallback trust same_nat devices signaling symmetric)
 infra
 for s in "${scenarios[@]}"; do
   log "scenario $s"
