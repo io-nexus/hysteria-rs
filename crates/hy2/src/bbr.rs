@@ -32,6 +32,9 @@ pub(crate) struct Bbr {
     delivered: u64,
     acked: u64,
     rates: [u64; FILTER],
+    ack_epoch: Instant,
+    epoch_bytes: u64,
+    extra_acked: [u64; FILTER],
     index: usize,
     rate: u64,
     last_growth: u64,
@@ -56,6 +59,9 @@ impl Bbr {
             delivered: 0,
             acked: 0,
             rates: [0; FILTER],
+            ack_epoch: now,
+            epoch_bytes: 0,
+            extra_acked: [0; FILTER],
             index: 0,
             rate: 0,
             last_growth: 0,
@@ -127,6 +133,25 @@ impl Bbr {
         (self.rate / 1000).min(128 * self.mtu)
     }
 
+    // ACKs can arrive in compressed trains after a gap. Keep enough room for
+    // the measured excess, without treating the burst as a higher link rate.
+    fn track_ack_burst(&mut self, now: Instant, acked: u64, limited: bool) {
+        if limited || self.rate == 0 || !matches!(self.mode, Mode::ProbeBw(_)) {
+            self.epoch_bytes = 0;
+            return;
+        }
+        let elapsed = now.duration_since(self.ack_epoch);
+        let mut expected = (self.rate as f64 * elapsed.as_secs_f64()) as u64;
+        if self.epoch_bytes <= expected || elapsed >= self.min_rtt {
+            self.ack_epoch = now;
+            self.epoch_bytes = 0;
+            expected = 0;
+        }
+        self.epoch_bytes += acked;
+        let excess = (self.epoch_bytes - expected).min(self.cwnd);
+        self.extra_acked[self.index] = self.extra_acked[self.index].max(excess);
+    }
+
     fn sample_round(&mut self, now: Instant, limited: bool) {
         let span = now.duration_since(self.round_start).max(self.min_rtt);
         let sample = (self.delivered as f64 / span.as_secs_f64()) as u64;
@@ -138,6 +163,7 @@ impl Bbr {
         }
         self.rates[self.index] = sample;
         self.index = (self.index + 1) % FILTER;
+        self.extra_acked[self.index] = 0;
         self.rate = self.rates.iter().copied().max().unwrap();
         match self.mode {
             Mode::Startup if !limited => {
@@ -179,6 +205,7 @@ impl Bbr {
         if round {
             self.sample_round(now, limited);
         }
+        self.track_ack_burst(now, acked, limited);
         let bdp = self.bdp();
         match self.mode {
             Mode::ProbeRtt(None) if in_flight <= 4 * self.mtu => {
@@ -225,7 +252,14 @@ impl Bbr {
             } else {
                 (self.bdp() as f64 * gain.min(1.25)) as u64
             };
-            let limit = paced.max(required).saturating_add(self.headroom());
+            // Keep the low-gain phase free to drain. Never allow more than
+            // 100 ms of burst credit or exceed the normal two-BDP cwnd.
+            let mut room = self.headroom();
+            if matches!(self.mode, Mode::ProbeBw(_)) && gain >= 1.0 {
+                let burst = self.extra_acked.iter().copied().max().unwrap();
+                room = room.max(burst.min(self.rate / 10));
+            }
+            let limit = paced.max(required).saturating_add(room);
             // During startup do not reduce the initial flight on the basis
             // of a partial round (e.g. the small authentication response).
             window = window.min(if self.mode == Mode::Startup {
@@ -305,6 +339,35 @@ mod tests {
         cc.on_ack(now, start, 2 * mtu, rtt);
         cc.on_end_acks(now, 28 * mtu, false, Some(30));
         assert_eq!(cc.window(), 30 * mtu);
+    }
+
+    #[test]
+    fn ack_bursts_have_a_bounded_budget_that_expires() {
+        let mut now = Instant::now();
+        let mut cc = Bbr::new(now, 1200);
+        cc.mode = Mode::ProbeBw(2);
+        cc.min_rtt = Duration::from_millis(240);
+        cc.srtt = cc.min_rtt;
+        cc.rate = 100_000;
+        cc.cwnd = 48_000;
+        let baseline = cc.window();
+        cc.track_ack_burst(now, 18_000, true);
+        assert_eq!(cc.window(), baseline);
+        cc.track_ack_burst(now, 4800, false);
+        now += Duration::from_millis(12);
+        cc.track_ack_burst(now, 4800, false);
+        assert_eq!(cc.window(), 24_000 + 8400);
+        cc.track_ack_burst(now, 24_000, false);
+        assert_eq!(cc.window(), 24_000 + 10_000);
+        cc.mode = Mode::ProbeBw(1);
+        assert!(cc.window() < 24_000);
+        for _ in 0..FILTER {
+            now += cc.min_rtt;
+            cc.delivered = 24_000;
+            cc.sample_round(now, false);
+        }
+        assert_eq!(cc.rate, 100_000);
+        assert_eq!(cc.window(), baseline);
     }
 
     #[test]
