@@ -149,7 +149,7 @@ pub struct Server {
 
 impl Server {
     pub async fn bind(cfg: ServerConfig, addr: SocketAddr) -> Result<Server, Error> {
-        let sock = std::net::UdpSocket::bind(addr)?;
+        let sock = hy_nat::bind_udp(addr)?;
         let runtime = quinn::default_runtime().ok_or_else(|| Error::Connect("no async runtime".into()))?;
         Self::with_socket(cfg, runtime.wrap_udp_socket(sock)?)
     }

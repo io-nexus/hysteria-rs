@@ -85,8 +85,9 @@ impl Drop for AttemptHandle {
 impl MuxSocket {
     /// Bind a new UDP socket.
     pub async fn bind(addr: SocketAddr, config: MuxSocketConfig) -> io::Result<Arc<Self>> {
-        let sock = UdpSocket::bind(addr).await?;
-        Ok(Self::from_tokio(sock, config))
+        let sock = crate::bind_udp(addr)?;
+        sock.set_nonblocking(true)?;
+        Ok(Self::from_tokio(UdpSocket::from_std(sock)?, config))
     }
 
     /// Wrap an existing socket. Must be called inside a Tokio runtime.

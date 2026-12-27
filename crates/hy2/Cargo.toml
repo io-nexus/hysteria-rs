@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+hy-nat.workspace = true
 hy2-proto.workspace = true
 tokio.workspace = true
 bytes.workspace = true
@@ -24,7 +25,6 @@ hpack.workspace = true
 rcgen.workspace = true
 
 [dev-dependencies]
-hy-nat.workspace = true
 tokio = { workspace = true }
 tracing-subscriber.workspace = true
 sha2.workspace = true

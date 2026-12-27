@@ -67,7 +67,7 @@ impl Client {
     /// Bind a new UDP socket and connect.
     pub async fn connect(server: SocketAddr, cfg: &ClientConfig) -> Result<Client, Error> {
         let bind: SocketAddr = if server.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
-        let sock = std::net::UdpSocket::bind(bind)?;
+        let sock = hy_nat::bind_udp(bind)?;
         let runtime = quinn::default_runtime().ok_or_else(|| Error::Connect("no async runtime".into()))?;
         let sock = runtime.wrap_udp_socket(sock)?;
         Self::connect_with_socket(sock, server, cfg).await

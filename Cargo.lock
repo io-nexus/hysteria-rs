@@ -668,6 +668,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "sha2",
+ "socket2",
  "thiserror",
  "tokio",
  "tracing",

@@ -44,6 +44,26 @@ pub enum NatError {
     Cancelled,
 }
 
+/// Bind an endpoint socket with room for QUIC bursts. Kernels may silently
+/// clamp either request; leave larger defaults and caller-owned sockets alone.
+pub fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    const TARGET: usize = 8 * 1024 * 1024;
+    let io = std::net::UdpSocket::bind(addr)?;
+    let sock = socket2::SockRef::from(&io);
+    if sock.recv_buffer_size().is_ok_and(|n| n < TARGET) {
+        if let Err(error) = sock.set_recv_buffer_size(TARGET) {
+            tracing::debug!(%error, "cannot enlarge UDP receive buffer");
+        }
+    }
+    if sock.send_buffer_size().is_ok_and(|n| n < TARGET) {
+        if let Err(error) = sock.set_send_buffer_size(TARGET) {
+            tracing::debug!(%error, "cannot enlarge UDP send buffer");
+        }
+    }
+    tracing::debug!(recv = ?sock.recv_buffer_size(), send = ?sock.send_buffer_size(), "UDP buffers in bytes");
+    Ok(io)
+}
+
 /// Turn an IPv4-mapped IPv6 address into a plain IPv4 address.
 pub fn unmap(addr: SocketAddr) -> SocketAddr {
     match addr {
