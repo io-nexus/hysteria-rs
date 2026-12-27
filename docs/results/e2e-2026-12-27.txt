@@ -1,0 +1,35 @@
+PASS no-tcp-path client cannot open TCP to server LAN or NAT: 10.1.0.2 OSError; 198.51.100.2 TimeoutError
+PASS rust-client-rust-server route=realms peer=198.51.100.2:42836 connect=52ms 4MiB in 158ms sha256 ok; local=['198.51.100.3:51707', '10.2.0.2:51707'] first=Ack fallback=[]
+PASS official-client-rust-server ok 4194304 bytes in 239ms sha256 ok; server saw peer=198.51.100.3:50672
+PASS rust-client-official-server route=realms peer=198.51.100.2:50675 connect=29ms 4MiB in 169ms sha256 ok; local=['198.51.100.3:37355', '10.2.0.2:37355'] first=Ack fallback=[]
+PASS direct-public-address route=direct peer=198.51.100.10:4443 connect=56ms 4MiB in 420ms sha256 ok; local=None first=None fallback=[]
+PASS restart/before route=realms peer=198.51.100.2:52533 connect=65ms 4MiB in 152ms sha256 ok; local=['198.51.100.3:48712', '10.2.0.2:48712'] first=Ack fallback=[]
+PASS restart/identity-kept device id and certificate unchanged across restart
+PASS restart/graceful (re-registered in 0.3s, same pairing, no re-pairing) route=realms peer=198.51.100.2:38740 connect=66ms 4MiB in 302ms sha256 ok; local=['198.51.100.3:46662', '10.2.0.2:46662'] first=Ack fallback=[]
+PASS restart/after-crash (old session released via persisted session id; re-registered in 0.3s) route=realms peer=198.51.100.2:54012 connect=73ms 4MiB in 384ms sha256 ok; local=['198.51.100.3:48504', '10.2.0.2:48504'] first=Ack fallback=[]
+PASS netchange/before route=realms peer=198.51.100.2:43290 connect=50ms 4MiB in 329ms sha256 ok; local=['198.51.100.3:33354', '10.2.0.2:33354'] first=Ack fallback=[]
+PASS netchange/server-public-ip (198.51.100.2:43290 -> 198.51.100.4:43290) route=realms peer=198.51.100.4:43290 connect=27ms 4MiB in 115ms sha256 ok; local=['198.51.100.3:56244', '10.2.0.2:56244'] first=Ack fallback=[]
+PASS netchange/client-public-ip (client now 198.51.100.5) route=realms peer=198.51.100.4:43290 connect=27ms 4MiB in 329ms sha256 ok; local=['198.51.100.5:38413', '10.2.0.2:38413'] first=Hello fallback=[]
+PASS rendezvous-down/client failed as expected: no route worked: realms failed at rendezvous: rendezvous: rendezvous request failed: error sending request: client error (Connect): tcp connect error: Connection refused (os error 111)
+PASS rendezvous-down/recovered (server re-registered by itself) route=realms peer=198.51.100.2:43269 connect=49ms 4MiB in 274ms sha256 ok; local=['198.51.100.3:42473', '10.2.0.2:42473'] first=Ack fallback=[]
+PASS udp-blocked/all-udp failed as expected: no route worked: realms failed at stun: STUN discovery failed: STUN discovery failed: no STUN responses received
+PASS udp-blocked/to-peer (STUN works, punch cannot) failed as expected: no route worked: realms failed at punch: hole punch failed: punch timed out
+PASS handshake-timeout (large UDP dropped) failed as expected: no route worked: realms failed at quic: QUIC connection failed: handshake timed out
+PASS fallback/auto-mode (rendezvous down, direct route used) route=direct peer=198.51.100.10:4443 connect=70ms 4MiB in 128ms sha256 ok; local=None first=None fallback=['realms at rendezvous: rendezvous: rendezvous request failed: error sending request: client error (Connect): tcp connect error: Connection refused (os error 111)']
+PASS fallback/forced-realms-never-falls-back failed as expected: no route worked: realms failed at rendezvous: rendezvous: rendezvous request failed: error sending request: client error (Connect): tcp connect error: Connection refused (os error 111)
+PASS trust/before route=realms peer=198.51.100.2:40890 connect=57ms 4MiB in 362ms sha256 ok; local=['198.51.100.3:33157', '10.2.0.2:33157'] first=Ack fallback=[]
+PASS trust/rotated-cert-rejected (no downgrade, no fallback) failed as expected: server certificate does not match the pairing: TLS verification failed: the cryptographic handshake failed: error 49: invalid peer certificate: ApplicationVerificationFailure
+PASS trust/import-refuses-new-cert new fingerprint refused without --allow-cert-change
+PASS trust/after-explicit-update route=realms peer=198.51.100.2:40607 connect=30ms 4MiB in 301ms sha256 ok; local=['198.51.100.3:48737', '10.2.0.2:48737'] first=Ack fallback=[]
+PASS same-nat/no-hairpin, host candidates on (peer 10.1.0.2:60614) route=realms peer=10.1.0.2:60614 connect=51ms 4MiB in 60ms sha256 ok; local=['198.51.100.2:37712', '10.1.1.2:37712'] first=Hello fallback=[]
+PASS same-nat/no-hairpin, public candidates only (expected to fail like the official client) failed as expected: no route worked: realms failed at punch: hole punch failed: punch timed out
+PASS devices/concurrent-A route=realms peer=198.51.100.2:49185 connect=71ms 4MiB in 446ms sha256 ok; local=['198.51.100.3:51835', '10.2.0.2:51835'] first=Hello fallback=[]
+PASS devices/concurrent-B route=realms peer=198.51.100.2:49185 connect=70ms 4MiB in 178ms sha256 ok; local=['198.51.100.3:48872', '10.2.0.2:48872'] first=Ack fallback=[]
+PASS devices/target-not-allowed server refused 127.0.0.1:17003 for c-<id>
+PASS devices/revoke-cuts-open-connection A's forwarded TCP stream closed after 0.4s
+PASS devices/revoked-A-rejected failed as expected: server rejected our credential: authentication rejected (HTTP status 404)
+PASS devices/B-unaffected-by-A-revocation route=realms peer=198.51.100.2:49185 connect=35ms 4MiB in 136ms sha256 ok; local=['198.51.100.3:48214', '10.2.0.2:48214'] first=Ack fallback=[]
+PASS devices/wrong-secret-rejected failed as expected: server rejected our credential: authentication rejected (HTTP status 404)
+PASS devices/official-client-revoked-rejected official client: authentication error, HTTP status code: 404
+PASS signaling/existing-channel (no rendezvous running) peer=198.51.100.2:53580 connect=120ms 4MiB sha256 ok; local=['198.51.100.3:47872', '10.2.0.2:47872']
+PASS symmetric-nat-both-sides (random ports; expected to fail, as documented upstream) failed as expected: no route worked: realms failed at punch: hole punch failed: punch timed out
