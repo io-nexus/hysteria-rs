@@ -75,6 +75,39 @@ async fn tcp_and_udp_roundtrip() {
 }
 
 #[tokio::test]
+async fn relay_keeps_reverse_direction_open_after_fin() {
+    let (_srv, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin(pin), "pw")).await.unwrap();
+    let mut stream = client.tcp(&target.local_addr().unwrap().to_string()).await.unwrap();
+    let (mut peer, _) = target.accept().await.unwrap();
+    let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut src = tokio::net::TcpStream::connect(local.local_addr().unwrap()).await.unwrap();
+    let (mut socket, _) = local.accept().await.unwrap();
+    let payload: Vec<_> = (0..(1024 * 1024 + 73)).map(|i| (i % 251) as u8).collect();
+    let request = async {
+        src.write_all(&payload[..3]).await.unwrap();
+        src.write_all(&payload[3..]).await.unwrap();
+        src.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        src.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"ok");
+    };
+    let response = async {
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).await.unwrap();
+        assert!(got == payload);
+        peer.write_all(b"ok").await.unwrap();
+        peer.shutdown().await.unwrap();
+    };
+    let (_, _, result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(request, response, stream.relay_tcp(&mut socket))
+    }).await.unwrap();
+    assert_eq!(result.unwrap(), (payload.len() as u64, 2));
+    assert!(socket.nodelay().unwrap());
+}
+
+#[tokio::test]
 async fn wrong_password_is_rejected_like_a_web_server() {
     let (_srv, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
     let err = Client::connect(addr, &ClientConfig::new("x", ServerVerify::Pin(pin), "nope")).await.err().unwrap();

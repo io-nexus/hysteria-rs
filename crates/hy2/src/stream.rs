@@ -1,9 +1,10 @@
 //! A proxied TCP connection over one QUIC bidirectional stream.
 
+use bytes::BytesMut;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 pub struct ProxyStream {
     pub send: quinn::SendStream,
@@ -19,7 +20,36 @@ impl ProxyStream {
     /// the number of bytes sent to QUIC and to TCP, respectively.
     pub async fn relay_tcp(&mut self, tcp: &mut tokio::net::TcpStream) -> io::Result<(u64, u64)> {
         tcp.set_nodelay(true)?;
-        tokio::io::copy_bidirectional_with_sizes(tcp, self, 65536, 65536).await
+        let (mut reader, mut writer) = tcp.split();
+        let upload = async {
+            let mut total = 0;
+            let mut buf = BytesMut::with_capacity(65536);
+            loop {
+                // Split off only the initialized bytes. Small reads can share
+                // the remaining allocation while Quinn retains data for retries.
+                if buf.capacity() == 0 {
+                    buf.reserve(65536);
+                }
+                let n = reader.read_buf(&mut buf).await?;
+                if n == 0 {
+                    self.send.shutdown().await?;
+                    return io::Result::Ok(total);
+                }
+                self.send.write_chunk(buf.split().freeze()).await?;
+                total += n as u64;
+            }
+        };
+        let download = async {
+            let mut buf = vec![0; 65536];
+            let mut total = 0;
+            while let Some(n) = self.recv.read(&mut buf).await? {
+                writer.write_all(&buf[..n]).await?;
+                total += n as u64;
+            }
+            writer.shutdown().await?;
+            io::Result::Ok(total)
+        };
+        tokio::try_join!(upload, download)
     }
 }
 
