@@ -79,7 +79,7 @@ impl Switch {
         } else {
             *s = Slot { ts, acks, losses };
         }
-        let min = ts.saturating_sub(SLOTS as u64);
+        let min = ts.saturating_sub(SLOTS as u64 - 1);
         let (a, l) = self.slots.iter().filter(|s| s.ts >= min).fold((0, 0), |(a, l), s| (a + s.acks, l + s.losses));
         self.ack_rate = if a + l < MIN_SAMPLES { 1.0 } else { (a as f64 / (a + l) as f64).max(MIN_ACK_RATE) };
     }
@@ -90,15 +90,19 @@ impl Controller for Switch {
         self.bbr.on_sent(now, bytes, pn)
     }
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: &quinn_proto::RttEstimator) {
-        self.rtt = rtt.get();
-        self.record(now, 1, 0);
+        if self.handle.brutal_rate() != 0 {
+            self.rtt = rtt.get();
+            self.record(now, 1, 0);
+        }
         self.bbr.on_ack(now, sent, bytes, app_limited, rtt)
     }
     fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, largest: Option<u64>) {
         self.bbr.on_end_acks(now, in_flight, app_limited, largest)
     }
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
-        self.record(now, 0, lost.div_ceil(self.mtu.max(1)).max(1));
+        if self.handle.brutal_rate() != 0 && lost != 0 {
+            self.record(now, 0, lost.div_ceil(self.mtu.max(1)));
+        }
         self.bbr.on_congestion_event(now, sent, persistent, lost)
     }
     fn on_mtu_update(&mut self, mtu: u16) {
@@ -123,5 +127,27 @@ impl Controller for Switch {
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_negotiated_brutal_tracks_packet_loss() {
+        let now = Instant::now();
+        let handle = CongestionHandle::default();
+        let mut cc = Factory::new(handle.clone()).build(now, 1200).into_any().downcast::<Switch>().unwrap();
+        cc.on_congestion_event(now, now, false, 12000);
+        assert_eq!(cc.slots[0].losses, 0);
+        handle.set_brutal(1_000_000);
+        cc.on_congestion_event(now, now, false, 0); // ECN, not packet loss
+        cc.on_congestion_event(now, now, false, 12000);
+        assert_eq!(cc.slots[0].losses, 10);
+        cc.record(now, 90, 0);
+        assert_eq!(cc.ack_rate, 0.9);
+        cc.record(now + Duration::from_secs(5), 50, 0);
+        assert_eq!(cc.ack_rate, 1.0);
     }
 }
