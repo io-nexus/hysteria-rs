@@ -15,6 +15,7 @@ rendezvous server (`apernet/hysteria-realm-server`).
 |---|---|
 | `hy2-proto` | Wire formats: QUIC varints, TCPRequest/TCPResponse, UDPMessage and fragmentation, auth headers, Salamander obfuscation. No I/O. |
 | `hy-nat` | STUN discovery, Realms punch packets, candidate selection (including symmetric-NAT port prediction), and `MuxSocket`, one UDP socket shared by STUN, punching and QUIC. Independent of Hysteria's proxy protocol. |
+| `hy-identity` | Persistent server identity (device ID, TLS certificate, random realm name), per-device credentials with revocation, client pairing records that hold references to a local secret store, and passphrase-sealed invites (Argon2id + ChaCha20-Poly1305). |
 | `hy2` | Hysteria 2 client and server on quinn: HTTP/3 authentication, TCP proxy streams, UDP relay over datagrams, certificate pinning, Brutal congestion control. Takes any `quinn::AsyncUdpSocket`. |
 
 More crates follow as the work in [docs/ROADMAP.md](docs/ROADMAP.md) lands.

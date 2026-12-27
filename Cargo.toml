@@ -4,6 +4,7 @@ members = [
     "crates/hy2-proto",
     "crates/hy-nat",
     "crates/hy2",
+    "crates/hy-identity",
 ]
 
 [workspace.package]
