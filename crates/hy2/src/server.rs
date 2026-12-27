@@ -373,7 +373,9 @@ async fn handle_tcp(st: &Arc<ConnState>, id: String, mut send: quinn::SendStream
     }
     tracing::debug!(id = %id, target = %addr, "TCP proxy established");
     let mut stream = ProxyStream::new(send, recv);
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
+    if let Err(e) = stream.relay_tcp(&mut target).await {
+        tracing::debug!(error = %e, "TCP relay ended");
+    }
 }
 
 struct UdpSess {

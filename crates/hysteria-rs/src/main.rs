@@ -592,7 +592,7 @@ async fn client(cli: &Cli, c: &ClientCmd) -> Result<()> {
                 tokio::spawn(async move {
                     match c.client.tcp(&remote).await {
                         Ok(mut st) => {
-                            let _ = tokio::io::copy_bidirectional(&mut s, &mut st).await;
+                            let _ = st.relay_tcp(&mut s).await;
                         }
                         Err(e) => eprintln!("stream failed: {e}"),
                     }

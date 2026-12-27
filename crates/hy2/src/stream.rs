@@ -14,6 +14,13 @@ impl ProxyStream {
     pub fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
         ProxyStream { send, recv }
     }
+
+    /// Relay a local TCP socket, preserving independent half-closes. Returns
+    /// the number of bytes sent to QUIC and to TCP, respectively.
+    pub async fn relay_tcp(&mut self, tcp: &mut tokio::net::TcpStream) -> io::Result<(u64, u64)> {
+        tcp.set_nodelay(true)?;
+        tokio::io::copy_bidirectional_with_sizes(tcp, self, 65536, 65536).await
+    }
 }
 
 impl AsyncRead for ProxyStream {

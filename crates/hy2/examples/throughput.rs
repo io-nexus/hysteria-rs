@@ -23,7 +23,6 @@ async fn transfer(
     let mut a = TcpStream::connect(local.local_addr()?).await?;
     let (mut relay, _) = local.accept().await?;
     let (mut b, _) = target.accept().await?;
-    relay.set_nodelay(true)?;
     let (src, dst) = if upload {
         (&mut a, &mut b)
     } else {
@@ -45,7 +44,7 @@ async fn transfer(
         assert_eq!(dst.read(&mut [0]).await?, 0);
         dst.shutdown().await
     };
-    let bridge = tokio::io::copy_bidirectional_with_sizes(&mut relay, &mut proxy, 65536, 65536);
+    let bridge = proxy.relay_tcp(&mut relay);
     let (_, _, (tx, rx)) = tokio::try_join!(send, receive, bridge)?;
     assert_eq!(tx + rx, data.len() as u64);
     Ok(start.elapsed())
