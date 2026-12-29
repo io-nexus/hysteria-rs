@@ -39,6 +39,24 @@ hysteria-rs client forward laptop --local 127.0.0.1:5901 --remote 127.0.0.1:5900
 
 Secrets are never passed as command-line arguments.
 
+## Bootstrap over SSH
+
+Applications can run `server setup --json` on a trusted, non-PTY SSH exec
+channel. Send one `hy_link::bootstrap::Setup` JSON line (v1, under 64 KiB)
+including a fresh, random invite passphrase, then read `Ready` and open its
+sealed invite. Never log that channel. This authorizes one new device for
+`127.0.0.1:<ssh_port>` only. The persistent mode initializes once, or use
+`--existing` to require an existing device-mode identity. Neither starts a
+daemon: supervise `server run --listen 0.0.0.0:<udp_port> --tcp-only` separately.
+`server status --json` returns identity metadata, not a daemon liveness check.
+`server add-device --json --passphrase-from-env` emits a non-secret receipt.
+
+With `--temporary`, the command instead starts a private ephemeral TCP-only
+server (UDP port zero allowed), replies with the actual UDP port, then accepts
+`hy_link::signaling` offers on that same channel until EOF. No rendezvous or
+persistent pairing is needed. Use `Target::from_invite` to keep client state
+in memory and keep the channel open as long as the QUIC connection is needed.
+
 ## Authentication modes
 
 - **Devices (default)**: each client gets its own credential

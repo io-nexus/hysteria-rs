@@ -14,6 +14,7 @@
 //! attempt at once.
 
 pub mod auth;
+pub mod bootstrap;
 pub mod client;
 pub mod server;
 pub mod signaling;

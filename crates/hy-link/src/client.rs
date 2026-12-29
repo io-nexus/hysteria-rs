@@ -1,7 +1,7 @@
 //! Connect to a paired device.
 
 use hy2::{Client, ClientConfig, ServerVerify, Stage};
-use hy_identity::{PairingRecord, PairingStore};
+use hy_identity::{invite::InviteRealm, Invite, PairingRecord, PairingStore};
 use hy_nat::{Family, MuxSocket, MuxSocketConfig, PunchConfig};
 use hy_realm::{RealmConnectConfig, RendezvousClient};
 use std::net::SocketAddr;
@@ -79,24 +79,34 @@ impl std::fmt::Debug for Target {
 impl Target {
     /// Resolve a stored pairing (secrets come from the local store).
     pub fn from_pairing(store: &PairingStore, rec: &PairingRecord) -> Result<Target, hy_identity::IdentityError> {
-        let pin: [u8; 32] = hex::decode(&rec.trust.certificate_sha256).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| hy_identity::IdentityError::Invalid("bad certificate fingerprint in pairing".into()))?;
-        let realm = match &rec.discovery {
-            Some(d) => {
-                let http = if d.scheme == "realm+http" { "http" } else { "https" };
-                let host = if d.host.contains(':') { format!("[{}]", d.host) } else { d.host.clone() };
-                Some(RealmTarget { base_url: format!("{http}://{host}:{}", d.port), token: store.resolve(&d.token_ref)?.expose().to_string(), name: d.name.clone() })
-            }
-            None => None,
-        };
+        let realm = if let Some(d) = &rec.discovery {
+            Some(InviteRealm { scheme: d.scheme.clone(), host: d.host.clone(), port: d.port, token: store.resolve(&d.token_ref)?.0, name: d.name.clone() })
+        } else { None };
+        Self::from_invite(&Invite {
+            v: 1, server_device_id: rec.device_id.clone(), server_label: rec.label.clone(),
+            cert_sha256: rec.trust.certificate_sha256.clone(), realm, direct: rec.direct.clone(),
+            auth: store.resolve(&rec.auth_ref)?.0, client_device_id: rec.client_device_id.clone(), stun: rec.stun.clone(),
+            salamander: rec.salamander_ref.as_ref().map(|r| store.resolve(r).map(|s| s.0)).transpose()?,
+        })
+    }
+
+    /// Construct an ephemeral target without writing client credentials to disk.
+    pub fn from_invite(inv: &Invite) -> Result<Target, hy_identity::IdentityError> {
+        let pin: [u8; 32] = hex::decode(&inv.cert_sha256).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| hy_identity::IdentityError::Invalid("bad certificate fingerprint in pairing".into()))?;
+        let realm = inv.realm.as_ref().map(|d| {
+            let http = if d.scheme == "realm+http" { "http" } else { "https" };
+            let host = if d.host.contains(':') { format!("[{}]", d.host) } else { d.host.clone() };
+            RealmTarget { base_url: format!("{http}://{host}:{}", d.port), token: d.token.clone(), name: d.name.clone() }
+        });
         Ok(Target {
-            device_id: rec.device_id.clone(),
+            device_id: inv.server_device_id.clone(),
             cert_sha256: pin,
-            auth: store.resolve(&rec.auth_ref)?.expose().to_string(),
+            auth: inv.auth.clone(),
             sni: "hysteria".into(),
-            direct: rec.direct.clone(),
+            direct: inv.direct.clone(),
             realm,
-            stun_servers: if rec.stun.is_empty() { hy_nat::stun::DEFAULT_SERVERS.iter().map(|s| s.to_string()).collect() } else { rec.stun.clone() },
-            salamander: rec.salamander_ref.as_ref().map(|r| store.resolve(r).map(|s| s.expose().to_string())).transpose()?,
+            stun_servers: if inv.stun.is_empty() { hy_nat::stun::DEFAULT_SERVERS.iter().map(|s| s.to_string()).collect() } else { inv.stun.clone() },
+            salamander: inv.salamander.clone(),
             punch_timeout: Duration::from_secs(10),
             family: Family::Any,
             host_candidates: true,

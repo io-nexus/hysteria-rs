@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod setup;
+
 #[derive(Parser)]
 #[command(name = "hysteria-rs", version, about = "Pair once, then reach your device through direct UDP or Hysteria Realms")]
 struct Cli {
@@ -50,6 +52,22 @@ enum AuthArg {
 
 #[derive(Subcommand)]
 enum ServerCmd {
+    /// Pair over a private application channel; exchange one JSON line each way.
+    Setup {
+        #[arg(long, required = true)]
+        json: bool,
+        /// Run on a fresh identity until stdin EOF, accepting signaling offers.
+        #[arg(long, conflicts_with = "existing")]
+        temporary: bool,
+        /// Only pair to an existing identity. Never initialize a replacement.
+        #[arg(long)]
+        existing: bool,
+    },
+    /// Read identity and pairing status, without exposing credentials.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Create the server identity (no-op if it exists).
     Init {
         /// Rendezvous, e.g. realm://rendezvous.example.com or
@@ -77,6 +95,9 @@ enum ServerCmd {
         listen: SocketAddr,
         #[arg(long)]
         no_realm: bool,
+        /// Only expose TCP targets; disable UDP relay.
+        #[arg(long)]
+        tcp_only: bool,
         #[arg(long = "stun")]
         stun: Vec<String>,
         #[arg(long)]
@@ -113,6 +134,9 @@ enum ServerCmd {
         /// Use HYSTERIA_RS_INVITE_PASSPHRASE instead of a generated one.
         #[arg(long)]
         passphrase_from_env: bool,
+        /// Machine-readable receipt; passphrase must be supplied separately.
+        #[arg(long, requires = "passphrase_from_env")]
+        json: bool,
     },
     /// List client devices.
     Devices,
@@ -330,6 +354,17 @@ async fn echo(listen: SocketAddr) -> Result<()> {
 async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
     let dir = state_dir(cli, "server")?;
     match c {
+        ServerCmd::Setup { temporary, existing, .. } => setup::run(&dir, *temporary, *existing).await,
+        ServerCmd::Status { json } => {
+            let id = ServerIdentity::load(&dir)?;
+            let devices = DeviceRegistry::open(id.devices_path()).list()?.iter().filter(|d| d.revoked_at.is_none()).count();
+            if *json {
+                println!("{}", serde_json::json!({"v":1, "version": env!("CARGO_PKG_VERSION"), "device_id": id.device_id(), "certificate": id.cert_sha256_hex(), "realm_configured": id.realm().is_some(), "auth_mode": id.auth_mode(), "active_devices": devices}));
+            } else {
+                println!("{}: {} active devices, realm configured: {}", id.device_id(), devices, id.realm().is_some());
+            }
+            Ok(())
+        }
         ServerCmd::Init { rendezvous, rendezvous_token_file, realm_name, auth, cert_names } => {
             let realm_server = match rendezvous {
                 Some(r) => {
@@ -369,9 +404,9 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
             }
             Ok(())
         }
-        ServerCmd::Run { listen, no_realm, stun, no_host_candidates, obfs_file, allow, heartbeat_secs } => {
+        ServerCmd::Run { listen, no_realm, tcp_only, stun, no_host_candidates, obfs_file, allow, heartbeat_secs } => {
             let id = ServerIdentity::load(&dir)?;
-            let mut opts = ServeOptions { listen: *listen, realm: !no_realm, host_candidates: !no_host_candidates, shared_allow: allow.clone(), heartbeat_interval: heartbeat_secs.map(Duration::from_secs), ..Default::default() };
+            let mut opts = ServeOptions { listen: *listen, realm: !no_realm, disable_udp: *tcp_only, host_candidates: !no_host_candidates, shared_allow: allow.clone(), heartbeat_interval: heartbeat_secs.map(Duration::from_secs), ..Default::default() };
             if !stun.is_empty() {
                 opts.stun_servers = stun.clone();
             }
@@ -400,7 +435,7 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
             running.shutdown().await;
             Ok(())
         }
-        ServerCmd::AddDevice { name, allow, direct, stun, obfs_file, out, passphrase_from_env } => {
+        ServerCmd::AddDevice { name, allow, direct, stun, obfs_file, out, passphrase_from_env, json } => {
             let id = ServerIdentity::load(&dir)?;
             let auth = match id.auth_mode() {
                 AuthMode::Devices => DeviceRegistry::open(id.devices_path()).add(name, allow.clone())?,
@@ -427,6 +462,9 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
             };
             let pass = if *passphrase_from_env { std::env::var("HYSTERIA_RS_INVITE_PASSPHRASE").context("HYSTERIA_RS_INVITE_PASSPHRASE not set")? } else { generate_passphrase() };
             write_private(out, inv.seal(&pass)?.as_bytes())?;
+            if *json {
+                println!("{}", serde_json::json!({"v":1, "device_id":id.device_id(), "client_device_id":inv.client_device_id}));
+            }
             if !auth.id.is_empty() {
                 eprintln!("added device {} ({name})", auth.id);
             }
