@@ -57,6 +57,17 @@ server (UDP port zero allowed), replies with the actual UDP port, then accepts
 persistent pairing is needed. Use `Target::from_invite` to keep client state
 in memory and keep the channel open as long as the QUIC connection is needed.
 
+On a host with a restricted management network, `server setup --json --temporary
+--listen 192.0.2.10:8443` overrides the requested UDP bind address and port.
+Use an address assigned to the host and allow UDP only from the intended peer.
+The invitation uses the requested `direct_host` and the actual bound port.
+An unavailable address or occupied port fails setup; there is no fallback to a
+wildcard address. Without `--listen`, the default remains `0.0.0.0:<udp_port>`.
+If a tunnel passes individual UDP datagrams but drops segmentation offload
+(GSO) batches, add `--no-gso` to that temporary server only. This can cost
+more CPU and does not change the system interface settings. Rust callers
+can set `QuicConfig::enable_gso` to `false` (default `true`).
+
 ## Authentication modes
 
 - **Devices (default)**: each client gets its own credential

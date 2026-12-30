@@ -82,6 +82,8 @@ impl Error {
 /// QUIC tuning shared by client and server.
 #[derive(Debug, Clone)]
 pub struct QuicConfig {
+    /// Batch outbound UDP segments when supported. Some tunnel drivers silently drop batches.
+    pub enable_gso: bool,
     pub max_idle_timeout: Duration,
     pub keep_alive: Option<Duration>,
     pub stream_receive_window: u32,
@@ -93,6 +95,7 @@ impl Default for QuicConfig {
     fn default() -> Self {
         // Mirrors the official defaults.
         QuicConfig {
+            enable_gso: true,
             max_idle_timeout: Duration::from_secs(30),
             keep_alive: Some(Duration::from_secs(10)),
             stream_receive_window: 8 * 1024 * 1024,
@@ -105,6 +108,7 @@ impl Default for QuicConfig {
 impl QuicConfig {
     pub(crate) fn transport(&self, cc: congestion::CongestionHandle) -> quinn::TransportConfig {
         let mut t = quinn::TransportConfig::default();
+        t.enable_segmentation_offload(self.enable_gso);
         t.max_idle_timeout(Some(self.max_idle_timeout.try_into().expect("idle timeout")));
         t.keep_alive_interval(self.keep_alive);
         t.stream_receive_window(self.stream_receive_window.into());

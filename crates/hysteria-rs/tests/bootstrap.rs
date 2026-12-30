@@ -44,6 +44,41 @@ async fn temporary_punch_acl_and_eof_cleanup() {
 }
 
 #[tokio::test]
+async fn temporary_listen_pins_the_invite_and_releases_the_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let bind = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut req = request();
+    req.udp_port = 0;
+    let mut child = cmd(&dir).args(["setup", "--json", "--temporary", "--listen", &bind.to_string(), "--no-gso"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let session = Session::new(join(child.stdout.take().unwrap(), child.stdin.take().unwrap()));
+    let ready = timeout(Duration::from_secs(12), session.setup(&req)).await.unwrap().unwrap();
+    assert_eq!(ready.udp_port, bind.port());
+    let inv = Invite::open(&ready.sealed, &req.passphrase).unwrap();
+    assert_eq!(inv.direct, vec![bind.to_string()]);
+    assert!(std::net::UdpSocket::bind(bind).is_err());
+    let target = Target::from_invite(&inv).unwrap();
+    let conn = hy_link::connect(&target, hy_link::RouteMode::Direct).await.unwrap();
+    assert_eq!(conn.route.peer, bind);
+    assert!(!conn.client.info().udp_enabled);
+    conn.client.close();
+    drop(session);
+    assert!(timeout(Duration::from_secs(4), child.wait()).await.unwrap().unwrap().success());
+    std::net::UdpSocket::bind(bind).unwrap();
+    assert!(!dir.path().join("server").exists());
+}
+
+#[tokio::test]
+async fn setup_rejects_socket_options_without_temporary() {
+    let dir = tempfile::tempdir().unwrap();
+    for option in ["--listen=127.0.0.1:8443", "--no-gso"] {
+        let out = cmd(&dir).args(["setup", "--json", option]).output().await.unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--temporary"));
+    }
+}
+
+#[tokio::test]
 async fn persistent_keeps_identity_and_redacts_status() {
     let dir = tempfile::tempdir().unwrap();
     let mut first = None;

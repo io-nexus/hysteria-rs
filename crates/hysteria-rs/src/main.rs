@@ -59,6 +59,12 @@ enum ServerCmd {
         /// Run on a fresh identity until stdin EOF, accepting signaling offers.
         #[arg(long, conflicts_with = "existing")]
         temporary: bool,
+        /// Override the temporary UDP bind address and port (default: 0.0.0.0:<requested port>).
+        #[arg(long, requires = "temporary")]
+        listen: Option<SocketAddr>,
+        /// Send UDP datagrams individually on tunnel paths that drop GSO batches.
+        #[arg(long, requires = "temporary")]
+        no_gso: bool,
         /// Only pair to an existing identity. Never initialize a replacement.
         #[arg(long)]
         existing: bool,
@@ -354,7 +360,7 @@ async fn echo(listen: SocketAddr) -> Result<()> {
 async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
     let dir = state_dir(cli, "server")?;
     match c {
-        ServerCmd::Setup { temporary, existing, .. } => setup::run(&dir, *temporary, *existing).await,
+        ServerCmd::Setup { temporary, existing, listen, no_gso, .. } => setup::run(&dir, *temporary, *existing, *listen, *no_gso).await,
         ServerCmd::Status { json } => {
             let id = ServerIdentity::load(&dir)?;
             let devices = DeviceRegistry::open(id.devices_path()).list()?.iter().filter(|d| d.revoked_at.is_none()).count();

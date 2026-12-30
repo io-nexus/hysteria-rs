@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use hy_identity::{invite::InviteRealm, server::AuthMode, DeviceRegistry, InitOptions, Invite, ServerIdentity};
 use hy_link::bootstrap::{Ready, Setup, MAX_LINE};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 
 fn line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
@@ -56,7 +57,7 @@ fn pairing(id: &ServerIdentity, req: &Setup, port: u16) -> Result<()> {
     result
 }
 
-pub async fn run(state: &Path, temporary: bool, existing: bool) -> Result<()> {
+pub async fn run(state: &Path, temporary: bool, existing: bool, listen: Option<SocketAddr>, no_gso: bool) -> Result<()> {
     ensure!(!io::stdin().is_terminal(), "use a private non-PTY application channel");
     let mut input = io::stdin().lock();
     let req: Setup = serde_json::from_slice(&line(&mut input)?.context("missing request")?).map_err(|_| anyhow::anyhow!("invalid setup request"))?;
@@ -87,8 +88,10 @@ pub async fn run(state: &Path, temporary: bool, existing: bool) -> Result<()> {
         return pairing(&id, &req, req.udp_port);
     }
     let mut opts = hy_link::ServeOptions {
-        listen: ([0, 0, 0, 0], req.udp_port).into(), realm: false, disable_udp: true, ..Default::default()
+        listen: listen.unwrap_or_else(|| ([0, 0, 0, 0], req.udp_port).into()),
+        realm: false, disable_udp: true, ..Default::default()
     };
+    opts.quic.enable_gso = !no_gso;
     if !req.stun.is_empty() { opts.stun_servers.clone_from(&req.stun); }
     let stun = opts.stun_servers.clone();
     let srv = hy_link::serve(&id, opts).await?;
