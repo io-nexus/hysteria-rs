@@ -28,6 +28,7 @@ pub struct ServeOptions {
     /// Allowed targets in shared-password mode.
     pub shared_allow: Vec<String>,
     pub quic: hy2::QuicConfig,
+    pub max_connections: Option<usize>,
     pub disable_udp: bool,
     pub heartbeat_interval: Option<Duration>,
 }
@@ -44,6 +45,7 @@ impl Default for ServeOptions {
             salamander: None,
             shared_allow: Vec::new(),
             quic: hy2::QuicConfig::default(),
+            max_connections: None,
             disable_udp: false,
             heartbeat_interval: None,
         }
@@ -94,6 +96,7 @@ impl RunningServer {
         }
         self.server.close();
         self.task.abort();
+        let _ = self.task.await;
     }
 }
 
@@ -136,26 +139,9 @@ pub async fn serve(identity: &ServerIdentity, opts: ServeOptions) -> Result<Runn
     let mut cfg = hy2::ServerConfig::new(chain, key, authenticator);
     cfg.policy = policy;
     cfg.quic = opts.quic.clone();
+    cfg.max_connections = opts.max_connections;
     cfg.disable_udp = opts.disable_udp;
     let server = Arc::new(hy2::Server::with_socket(cfg, mux.quic_socket())?);
-    let s = server.clone();
-    let task = tokio::spawn(async move { s.serve().await });
-    if let Some(reg) = &devices {
-        // Cut off connections of devices revoked while connected.
-        let (reg, sessions) = (reg.clone(), server.sessions().clone());
-        tokio::spawn(async move {
-            let mut t = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                t.tick().await;
-                for id in sessions.identities() {
-                    if !reg.is_active(&id) {
-                        let n = sessions.disconnect(&id);
-                        tracing::info!(device = %id, connections = n, "device revoked; closed its connections");
-                    }
-                }
-            }
-        });
-    }
 
     let realm = match (opts.realm, identity.realm()) {
         (true, Some(r)) => {
@@ -180,6 +166,25 @@ pub async fn serve(identity: &ServerIdentity, opts: ServeOptions) -> Result<Runn
         }
         _ => None,
     };
+    let (s, registry) = (server.clone(), devices.clone());
+    let task = tokio::spawn(async move {
+        let Some(reg) = registry else { return s.serve().await };
+        let sessions = s.sessions();
+        let mut t = tokio::time::interval(Duration::from_secs(1));
+        // Keep the revocation watcher scoped to the accept loop.
+        let watch = async {
+            loop {
+                t.tick().await;
+                for id in sessions.identities() {
+                    if !reg.is_active(&id) {
+                        let n = sessions.disconnect(&id);
+                        tracing::info!(device = %id, connections = n, "device revoked; closed its connections");
+                    }
+                }
+            }
+        };
+        tokio::select! { _ = s.serve() => {}, _ = watch => {} }
+    });
     Ok(RunningServer { mux, server, realm, devices, task })
 }
 

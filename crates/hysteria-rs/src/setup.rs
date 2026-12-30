@@ -57,10 +57,31 @@ fn pairing(id: &ServerIdentity, req: &Setup, port: u16) -> Result<()> {
     result
 }
 
-pub async fn run(state: &Path, temporary: bool, existing: bool, listen: Option<SocketAddr>, no_gso: bool) -> Result<()> {
+pub async fn run(state: &Path, temporary: bool, existing: bool, listen: Option<SocketAddr>, resources: &super::Resources) -> Result<()> {
     ensure!(!io::stdin().is_terminal(), "use a private non-PTY application channel");
-    let mut input = io::stdin().lock();
-    let req: Setup = serde_json::from_slice(&line(&mut input)?.context("missing request")?).map_err(|_| anyhow::anyhow!("invalid setup request"))?;
+    // A Tokio blocking stdin read would hold runtime shutdown hostage. This
+    // process-only reader owns no server resources and dies with the CLI.
+    let (tx, mut offers) = tokio::sync::mpsc::channel(4);
+    let (done, eof) = tokio::sync::oneshot::channel();
+    let first = if temporary {
+        std::thread::Builder::new().name("ssh-stdin".into()).spawn(move || {
+            let read = || -> Result<()> {
+                let mut input = io::stdin().lock();
+                while let Some(offer) = line(&mut input)? {
+                    tx.try_send(offer).map_err(|_| anyhow::anyhow!("signaling queue unavailable"))?;
+                }
+                Ok(())
+            };
+            let _ = done.send(read());
+        })?;
+        tokio::select! {
+            msg = offers.recv() => msg,
+            _ = resources.wait(None) => return Ok(()),
+        }
+    } else {
+        line(&mut io::stdin().lock())?
+    };
+    let req: Setup = serde_json::from_slice(&first.context("missing request")?).map_err(|_| anyhow::anyhow!("invalid setup request"))?;
     ensure!(req.v == 1 && req.ssh_port != 0 && (temporary || req.udp_port != 0), "invalid version or port");
     ensure!((1..=256).contains(&req.name.len()) && req.passphrase.trim().len() >= 12, "invalid name or passphrase");
     let host = &req.direct_host;
@@ -91,20 +112,29 @@ pub async fn run(state: &Path, temporary: bool, existing: bool, listen: Option<S
         listen: listen.unwrap_or_else(|| ([0, 0, 0, 0], req.udp_port).into()),
         realm: false, disable_udp: true, ..Default::default()
     };
-    opts.quic.enable_gso = !no_gso;
+    resources.apply(&mut opts);
     if !req.stun.is_empty() { opts.stun_servers.clone_from(&req.stun); }
     let stun = opts.stun_servers.clone();
     let srv = hy_link::serve(&id, opts).await?;
     let responder = srv.signal_responder(id.device_id(), stun);
-    pairing(&id, &req, srv.local_addr()?.port())?;
-    // The CLI's multi-thread Tokio runtime drives QUIC while the main thread
-    // waits for the SSH channel. A failed punch must not kill a direct route.
-    while let Some(offer) = line(&mut input)? {
-        match responder.handle_offer(&offer).await {
-            Ok(answer) => reply(&answer)?,
-            Err(_) => reply(br#"{"error":"invalid signaling offer"}"#)?,
+    let result = async {
+        pairing(&id, &req, srv.local_addr()?.port())?;
+        let signaling = async {
+            while let Some(offer) = offers.recv().await {
+                match responder.handle_offer(&offer).await {
+                    Ok(answer) => reply(&answer)?,
+                    Err(_) => reply(br#"{"error":"invalid signaling offer"}"#)?,
+                }
+            }
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            result = eof => result.context("stdin reader failed")?,
+            _ = resources.wait(Some(&srv)) => Ok(()),
+            result = signaling => result,
         }
-    }
+    }.await;
     srv.shutdown().await;
-    Ok(())
+    result
 }

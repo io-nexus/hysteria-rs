@@ -88,6 +88,9 @@ pub struct QuicConfig {
     pub keep_alive: Option<Duration>,
     pub stream_receive_window: u32,
     pub receive_window: u32,
+    /// Unacknowledged stream data per connection; None uses Quinn's default.
+    pub send_window: Option<u32>,
+    pub datagram_buffer: Option<usize>,
     pub max_incoming_streams: u32,
 }
 
@@ -100,6 +103,8 @@ impl Default for QuicConfig {
             keep_alive: Some(Duration::from_secs(10)),
             stream_receive_window: 8 * 1024 * 1024,
             receive_window: 20 * 1024 * 1024,
+            send_window: None,
+            datagram_buffer: None,
             max_incoming_streams: 1024,
         }
     }
@@ -114,8 +119,14 @@ impl QuicConfig {
         t.stream_receive_window(self.stream_receive_window.into());
         t.receive_window(self.receive_window.into());
         t.max_concurrent_bidi_streams(self.max_incoming_streams.into());
-        t.max_concurrent_uni_streams(16u32.into());
-        t.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+        t.max_concurrent_uni_streams(self.max_incoming_streams.min(16).into());
+        if let Some(bytes) = self.send_window {
+            t.send_window(bytes.into());
+        }
+        t.datagram_receive_buffer_size(Some(self.datagram_buffer.unwrap_or(4 * 1024 * 1024)));
+        if let Some(bytes) = self.datagram_buffer {
+            t.datagram_send_buffer_size(bytes);
+        }
         t.congestion_controller_factory(congestion::Factory::new(cc));
         t
     }

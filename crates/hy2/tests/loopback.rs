@@ -50,6 +50,42 @@ async fn echo_udp() -> SocketAddr {
 }
 
 #[tokio::test]
+async fn stalled_handshake_counts_toward_limit_but_not_idle_liveness() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let (chain, key, pin) = cert();
+    let mut config = ServerConfig::new(chain, key, Arc::new(PasswordAuth("pw".into())));
+    config.max_connections = Some(1);
+    let server = Arc::new(Server::bind(config, "127.0.0.1:0".parse().unwrap()).await.unwrap());
+    let addr = server.local_addr().unwrap();
+    let s = server.clone();
+    let task = tokio::spawn(async move { s.serve().await });
+
+    // Relay the initial flight (the ClientHello may span several datagrams).
+    // Hold the response so the handshake cannot finish.
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let via = relay.local_addr().unwrap();
+    let client = move || ClientConfig::new("anything", ServerVerify::Pin(pin), "pw");
+    let pending = tokio::spawn(async move { Client::connect(via, &client()).await });
+    let mut buf = [0; 65536];
+    let limit = Duration::from_secs(3);
+    timeout(limit, async {
+        loop {
+            let (n, from) = relay.recv_from(&mut buf).await.unwrap();
+            if from == addr { break; }
+            relay.send_to(&buf[..n], addr).await.unwrap();
+        }
+    }).await.unwrap();
+    assert_eq!(server.open_connections(), 1);
+    assert_eq!(server.sessions().authenticated_count(), 0);
+    assert!(timeout(limit, Client::connect(addr, &client())).await.unwrap().is_err());
+    timeout(limit, server.sessions().wait_idle(Duration::from_millis(50))).await.unwrap();
+    pending.abort();
+    server.close();
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn tcp_and_udp_roundtrip() {
     let (_srv, addr, pin) = start(Arc::new(PasswordAuth("pw".into()))).await;
     let echo = echo_tcp().await;

@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod resources;
 mod setup;
+use resources::Resources;
 
 #[derive(Parser)]
 #[command(name = "hysteria-rs", version, about = "Pair once, then reach your device through direct UDP or Hysteria Realms")]
@@ -53,6 +55,8 @@ enum AuthArg {
 #[derive(Subcommand)]
 enum ServerCmd {
     /// Pair over a private application channel; exchange one JSON line each way.
+    #[command(group(clap::ArgGroup::new("runtime").multiple(true).requires("temporary")
+        .args(["profile", "no_gso", "gso", "idle_exit_secs", "max_connections", "resource_stats"])))]
     Setup {
         #[arg(long, required = true)]
         json: bool,
@@ -62,9 +66,8 @@ enum ServerCmd {
         /// Override the temporary UDP bind address and port (default: 0.0.0.0:<requested port>).
         #[arg(long, requires = "temporary")]
         listen: Option<SocketAddr>,
-        /// Send UDP datagrams individually on tunnel paths that drop GSO batches.
-        #[arg(long, requires = "temporary")]
-        no_gso: bool,
+        #[command(flatten)]
+        resources: Resources,
         /// Only pair to an existing identity. Never initialize a replacement.
         #[arg(long)]
         existing: bool,
@@ -97,6 +100,8 @@ enum ServerCmd {
     Show { #[arg(long)] reveal_realm: bool },
     /// Serve: direct clients and, if configured, Realms.
     Run {
+        #[command(flatten)]
+        resources: Resources,
         #[arg(long, default_value = "0.0.0.0:0")]
         listen: SocketAddr,
         #[arg(long)]
@@ -308,9 +313,25 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if let Cmd::Server(ServerCmd::Setup { resources, .. } | ServerCmd::Run { resources, .. }) = &cli.cmd {
+        if let Some(n) = resources.workers() {
+            runtime.worker_threads(n);
+        }
+    }
+    let temporary = matches!(&cli.cmd, Cmd::Server(ServerCmd::Setup { temporary: true, .. }));
+    let runtime = runtime.enable_all().build()?;
+    let result = runtime.block_on(execute(cli));
+    if temporary {
+        // A cancelled signaling offer may still have a blocking DNS lookup.
+        runtime.shutdown_timeout(Duration::from_millis(200));
+    }
+    result
+}
+
+async fn execute(cli: Cli) -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new(&cli.log)).with_writer(std::io::stderr).init();
     match &cli.cmd {
         Cmd::Server(c) => server(&cli, c).await,
@@ -360,7 +381,7 @@ async fn echo(listen: SocketAddr) -> Result<()> {
 async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
     let dir = state_dir(cli, "server")?;
     match c {
-        ServerCmd::Setup { temporary, existing, listen, no_gso, .. } => setup::run(&dir, *temporary, *existing, *listen, *no_gso).await,
+        ServerCmd::Setup { temporary, existing, listen, resources, .. } => setup::run(&dir, *temporary, *existing, *listen, resources).await,
         ServerCmd::Status { json } => {
             let id = ServerIdentity::load(&dir)?;
             let devices = DeviceRegistry::open(id.devices_path()).list()?.iter().filter(|d| d.revoked_at.is_none()).count();
@@ -410,7 +431,7 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
             }
             Ok(())
         }
-        ServerCmd::Run { listen, no_realm, tcp_only, stun, no_host_candidates, obfs_file, allow, heartbeat_secs } => {
+        ServerCmd::Run { listen, no_realm, tcp_only, stun, no_host_candidates, obfs_file, allow, heartbeat_secs, resources } => {
             let id = ServerIdentity::load(&dir)?;
             let mut opts = ServeOptions { listen: *listen, realm: !no_realm, disable_udp: *tcp_only, host_candidates: !no_host_candidates, shared_allow: allow.clone(), heartbeat_interval: heartbeat_secs.map(Duration::from_secs), ..Default::default() };
             if !stun.is_empty() {
@@ -419,6 +440,7 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
             if let Some(f) = obfs_file {
                 opts.salamander = Some(std::fs::read_to_string(f)?.trim().to_string());
             }
+            resources.apply(&mut opts);
             let running = hy_link::serve(&id, opts).await?;
             eprintln!("serving device {} on udp {}", id.device_id(), running.local_addr()?);
             if let Some(r) = &running.realm {
@@ -436,7 +458,7 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
                     }
                 });
             }
-            shutdown_signal().await;
+            resources.wait(Some(&running)).await;
             eprintln!("shutting down");
             running.shutdown().await;
             Ok(())

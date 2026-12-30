@@ -75,6 +75,7 @@ pub struct ServerConfig {
     pub authenticator: Arc<dyn Authenticator>,
     pub policy: Arc<dyn ConnectPolicy>,
     pub quic: QuicConfig,
+    pub max_connections: Option<usize>,
     pub disable_udp: bool,
     /// Server receive limit in bytes/s announced to clients (0 = unlimited).
     pub rx_bps: u64,
@@ -94,6 +95,7 @@ impl ServerConfig {
             authenticator,
             policy: Arc::new(AllowAll),
             quic: QuicConfig::default(),
+            max_connections: None,
             disable_udp: false,
             rx_bps: 0,
             tx_bps: 0,
@@ -109,6 +111,7 @@ impl ServerConfig {
 #[derive(Default)]
 pub struct Sessions {
     by_id: Mutex<HashMap<String, Vec<quinn::Connection>>>,
+    changed: tokio::sync::Notify,
 }
 
 impl Sessions {
@@ -117,6 +120,22 @@ impl Sessions {
         let v = m.entry(id.to_string()).or_default();
         v.retain(|c| c.close_reason().is_none());
         v.push(c);
+        self.changed.notify_one();
+    }
+
+    pub fn authenticated_count(&self) -> usize {
+        self.by_id.lock().unwrap().values().flatten().filter(|c| c.close_reason().is_none()).count()
+    }
+
+    /// Single lifecycle observer. Even a short authenticated session resets the timer.
+    pub async fn wait_idle(&self, duration: Duration) {
+        loop {
+            if self.authenticated_count() != 0 {
+                self.changed.notified().await;
+            } else if tokio::time::timeout(duration, self.changed.notified()).await.is_err() && self.authenticated_count() == 0 {
+                return;
+            }
+        }
     }
 
     /// Identities with at least one open connection.
@@ -166,6 +185,9 @@ impl Server {
         let tls = crate::tls::server_config(cfg.cert_chain.clone(), cfg.key.clone_key()).map_err(|e| Error::Tls(e.to_string()))?;
         let crypto = Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| Error::Tls(e.to_string()))?);
         let mut base = quinn::ServerConfig::with_crypto(crypto.clone());
+        if let Some(limit) = cfg.max_connections {
+            base.max_incoming(limit);
+        }
         base.transport_config(Arc::new(cfg.quic.transport(CongestionHandle::default())));
         let runtime = quinn::default_runtime().ok_or_else(|| Error::Connect("no async runtime".into()))?;
         let endpoint = quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(base), socket, runtime)?;
@@ -180,9 +202,19 @@ impl Server {
         &self.sessions
     }
 
+    pub fn open_connections(&self) -> usize {
+        self.endpoint.open_connections()
+    }
+
     /// Accept and serve connections until the endpoint closes.
     pub async fn serve(&self) {
         while let Some(incoming) = self.endpoint.accept().await {
+            // accept_with registers the connection synchronously, before spawning
+            // the handshake. Count handshaking, authenticated and draining peers.
+            if self.cfg.max_connections.is_some_and(|limit| self.open_connections() >= limit) {
+                incoming.refuse();
+                continue;
+            }
             let cc = CongestionHandle::default();
             let mut sc = quinn::ServerConfig::with_crypto(self.crypto.clone());
             sc.transport_config(Arc::new(self.cfg.quic.transport(cc.clone())));
@@ -252,7 +284,9 @@ async fn handle_conn(conn: quinn::Connection, cfg: Arc<ServerConfig>, cc: Conges
                 tokio::spawn(async move { handle_bi(st, send, recv).await });
             }
             Err(e) => {
+                let _guard = st.auth_lock.lock().await;
                 if let Some(id) = st.id.get() {
+                    st.sessions.changed.notify_one();
                     tracing::info!(%remote, id = %id, reason = %e, "client disconnected");
                 }
                 break;

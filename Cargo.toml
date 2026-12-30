@@ -52,3 +52,10 @@ base64 = "0.22"
 fs4 = { version = "0.13", features = ["sync"] }
 tempfile = "3"
 directories = "6"
+
+[profile.ssh]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
+panic = "abort"

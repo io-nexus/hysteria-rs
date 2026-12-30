@@ -68,6 +68,61 @@ If a tunnel passes individual UDP datagrams but drops segmentation offload
 more CPU and does not change the system interface settings. Rust callers
 can set `QuicConfig::enable_gso` to `false` (default `true`).
 
+### SSH deployment on resource-limited hosts
+
+`cargo build --locked --profile ssh -p hysteria-rs` produces a size-optimized,
+stripped `target/ssh/hysteria-rs` (thin LTO, abort on panic). This is a build
+choice, independent of the runtime `--profile`. The executable and v1 setup
+protocol are unchanged. For example, over a private SSH exec channel:
+
+```sh
+hysteria-rs server setup --json --temporary --profile minimal --gso auto \
+  --idle-exit-secs 90 --max-connections 2
+```
+
+The same runtime flags work on `server run`, not on persistent pairing.
+Probe **each subcommand's** `--help` before adding flags on older binaries;
+omit unsupported options only when safe, or upgrade first if a limit is required.
+Older temporary servers may support `--no-gso` but not `--gso off`.
+
+| Profile | Tokio workers | Stream / total receive | Send window | Bidirectional streams | Datagram queues (RX / TX) |
+|---|---:|---:|---:|---:|---:|
+| minimal | 1 | 256 KiB / 1 MiB | 1 MiB | 8 | 64 / 64 KiB |
+| light | 2 | 1 MiB / 4 MiB | 4 MiB | 32 | 256 / 256 KiB |
+| standard (default) | Tokio default | 8 MiB / 20 MiB | Quinn default | 1024 | 4 / 1 MiB |
+| performance | Tokio default | 16 MiB / 64 MiB | 64 MiB | 2048 | 4 / 1 MiB |
+
+Windows and queues are per QUIC connection, not preallocations or hard RSS
+limits. Smaller windows may reduce throughput on long paths. Workers exclude
+the main thread, SSH stdin reader and blocking operations. Pairing still uses
+Argon2id (19 MiB workspace, two passes, one lane) in every profile. As an
+initial planning estimate, leave at least 48 MiB available per minimal setup,
+plus any tmpfs upload, other processes and extra connection/stream load.
+Measure on the target; profiles never relax certificate or device checks.
+
+- `--max-connections N` limits simultaneous QUIC connections, including
+  handshakes and draining connections. The pending Initial queue is also
+  capped at N. Omit for the previous behavior (no added cap).
+- `--idle-exit-secs N` exits after N seconds without an authenticated
+  connection, not inactivity on a live SSH session. A new authenticated
+  connection resets the timer. The temporary server also bounds the initial
+  request wait and starts a fresh timer after Ready. EOF stops it even with
+  live clients. Both numeric limits require positive integers; no idle exit
+  is enabled by default. `server run` does not depend on stdin.
+- GSO remains allowed by default. `--gso on` permits it where supported;
+  `--gso off` or `--no-gso` disables it for this server. Do not combine the
+  two flags. `--gso auto` conservatively disables batching on CGNAT or
+  Tailscale IPv6 listen addresses, OpenWrt, or hosts with a recognized Linux
+  tunnel interface (e.g. `tailscale0`, `tun0`, `wg0`). This is a heuristic,
+  not a delivery test: an unrelated tunnel can trigger it and a remote tunnel
+  may be invisible. No interface settings are changed.
+- `--resource-stats` emits a `resources ` line with JSON to stderr at startup
+  and every 10 seconds: profile, worker count, open/authenticated counts,
+  RSS and peak RSS in KiB and thread count (procfs values are null when
+  unavailable). No addresses, IDs or credentials are included in these
+  samples. Keep stderr separate from protocol stdout; ordinary logs may still
+  include connection metadata. Use `--log off` to suppress tracing.
+
 ## Authentication modes
 
 - **Devices (default)**: each client gets its own credential
