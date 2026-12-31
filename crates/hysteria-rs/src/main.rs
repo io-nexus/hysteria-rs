@@ -19,6 +19,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod resources;
 mod setup;
+#[cfg(unix)]
+mod ssh_signal;
 use resources::Resources;
 
 #[derive(Parser)]
@@ -72,6 +74,12 @@ enum ServerCmd {
         #[arg(long)]
         existing: bool,
     },
+    /// Pass one signaling offer to a running server over a private non-PTY channel.
+    #[cfg(unix)]
+    Signal {
+        #[arg(long, required = true)]
+        json: bool,
+    },
     /// Read identity and pairing status, without exposing credentials.
     Status {
         #[arg(long)]
@@ -109,6 +117,9 @@ enum ServerCmd {
         /// Only expose TCP targets; disable UDP relay.
         #[arg(long)]
         tcp_only: bool,
+        /// Accept SSH signaling via a private local socket (Unix, device authentication only).
+        #[arg(long)]
+        ssh_signaling: bool,
         #[arg(long = "stun")]
         stun: Vec<String>,
         #[arg(long)]
@@ -382,11 +393,17 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
     let dir = state_dir(cli, "server")?;
     match c {
         ServerCmd::Setup { temporary, existing, listen, resources, .. } => setup::run(&dir, *temporary, *existing, *listen, resources).await,
+        #[cfg(unix)]
+        ServerCmd::Signal { .. } => ssh_signal::relay(&dir).await,
         ServerCmd::Status { json } => {
             let id = ServerIdentity::load(&dir)?;
             let devices = DeviceRegistry::open(id.devices_path()).list()?.iter().filter(|d| d.revoked_at.is_none()).count();
             if *json {
-                println!("{}", serde_json::json!({"v":1, "version": env!("CARGO_PKG_VERSION"), "device_id": id.device_id(), "certificate": id.cert_sha256_hex(), "realm_configured": id.realm().is_some(), "auth_mode": id.auth_mode(), "active_devices": devices}));
+                #[cfg(unix)]
+                let ssh_signaling = ssh_signal::available(&dir);
+                #[cfg(not(unix))]
+                let ssh_signaling = false;
+                println!("{}", serde_json::json!({"v":1, "version": env!("CARGO_PKG_VERSION"), "device_id": id.device_id(), "certificate": id.cert_sha256_hex(), "realm_configured": id.realm().is_some(), "auth_mode": id.auth_mode(), "active_devices": devices, "ssh_signaling": ssh_signaling}));
             } else {
                 println!("{}: {} active devices, realm configured: {}", id.device_id(), devices, id.realm().is_some());
             }
@@ -431,7 +448,7 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
             }
             Ok(())
         }
-        ServerCmd::Run { listen, no_realm, tcp_only, stun, no_host_candidates, obfs_file, allow, heartbeat_secs, resources } => {
+        ServerCmd::Run { listen, no_realm, tcp_only, ssh_signaling, stun, no_host_candidates, obfs_file, allow, heartbeat_secs, resources } => {
             let id = ServerIdentity::load(&dir)?;
             let mut opts = ServeOptions { listen: *listen, realm: !no_realm, disable_udp: *tcp_only, host_candidates: !no_host_candidates, shared_allow: allow.clone(), heartbeat_interval: heartbeat_secs.map(Duration::from_secs), ..Default::default() };
             if !stun.is_empty() {
@@ -441,7 +458,16 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
                 opts.salamander = Some(std::fs::read_to_string(f)?.trim().to_string());
             }
             resources.apply(&mut opts);
+            #[cfg(unix)]
+            let servers = opts.stun_servers.clone();
+            #[cfg(not(unix))]
+            if *ssh_signaling { bail!("SSH signaling requires Unix"); }
             let running = hy_link::serve(&id, opts).await?;
+            #[cfg(unix)]
+            let _bridge = if *ssh_signaling {
+                let responder = running.signal_responder(id.device_id(), servers).with_host_candidates(!no_host_candidates);
+                Some(ssh_signal::listen(&dir, responder, running.devices.clone().context("SSH signaling requires device authentication")?)?)
+            } else { None };
             eprintln!("serving device {} on udp {}", id.device_id(), running.local_addr()?);
             if let Some(r) = &running.realm {
                 let mut st = r.status();

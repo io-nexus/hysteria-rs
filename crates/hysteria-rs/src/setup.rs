@@ -8,7 +8,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 
-fn line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
+pub(super) fn line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     let mut b = vec![];
     if input.take(MAX_LINE as u64).read_until(b'\n', &mut b)? == 0 {
         return Ok(None);
@@ -17,7 +17,7 @@ fn line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     Ok(Some(b))
 }
 
-fn reply(data: &[u8]) -> Result<()> {
+pub(super) fn reply(data: &[u8]) -> Result<()> {
     ensure!(data.len() < MAX_LINE, "oversized reply");
     let mut out = io::stdout().lock();
     out.write_all(data)?;

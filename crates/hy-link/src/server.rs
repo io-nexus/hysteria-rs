@@ -161,7 +161,7 @@ pub async fn serve(identity: &ServerIdentity, opts: ServeOptions) -> Result<Runn
             Some(RealmServer::start(mux.clone(), rv, r.name.clone(), rcfg, move |s| store_runtime(&id2, s)))
         }
         (true, None) => {
-            tracing::info!("no rendezvous configured; serving direct connections only");
+            tracing::info!("no Realms rendezvous configured");
             None
         }
         _ => None,

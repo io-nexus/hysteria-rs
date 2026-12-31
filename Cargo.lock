@@ -617,7 +617,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hy-identity"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "hy-link"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "hy-identity",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "hy-nat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "hy2-proto",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "hy-realm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "hy2"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "hex",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "hy2-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake2",
  "bytes",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "hysteria-rs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",

@@ -51,6 +51,17 @@ daemon: supervise `server run --listen 0.0.0.0:<udp_port> --tcp-only` separately
 `server status --json` returns identity metadata, not a daemon liveness check.
 `server add-device --json --passphrase-from-env` emits a non-secret receipt.
 
+On Unix, add `--ssh-signaling` to `server run` to enable hole punching on
+the **existing** UDP listener with device authentication. The daemon creates
+`server/ssh.sock` (0600) inside its private state directory. No public control
+port is added. On a trusted non-PTY SSH exec channel as the same user, run
+`server signal --json` with the same `--state-dir`. Use a `bootstrap::Session`
+as the channel for `signaling::connect_via` with the paired client device ID.
+Each invocation relays one offer and one answer, then can exit. A revoked or
+unknown device returns `{"error":"denied"}`; stop without retrying. Never log
+the exchange. Both peers need working STUN and compatible UDP paths. Set the
+daemon's STUN servers with `--stun`; the client cannot override them.
+
 With `--temporary`, the command instead starts a private ephemeral TCP-only
 server (UDP port zero allowed), replies with the actual UDP port, then accepts
 `hy_link::signaling` offers on that same channel until EOF. No rendezvous or

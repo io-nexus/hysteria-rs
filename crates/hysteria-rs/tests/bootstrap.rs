@@ -154,3 +154,62 @@ async fn persistent_keeps_identity_and_redacts_status() {
         assert_eq!(serde_json::from_str::<serde_json::Value>(&s).unwrap()["device_id"], inv.server_device_id);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_signaling_uses_listener_and_rejects_revoked_devices() {
+    use hy_link::signaling::SignalChannel;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut req = request();
+    req.stun.push(stun.local_addr().unwrap().to_string());
+    req.ssh_port = tcp.local_addr().unwrap().port();
+    req.udp_port = addr.port();
+    tokio::spawn(hy_nat::stun::serve(stun));
+    let mut setup = cmd(&dir).args(["setup", "--json"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let session = Session::new(join(setup.stdout.take().unwrap(), setup.stdin.take().unwrap()));
+    let ready = session.setup(&req).await.unwrap();
+    let inv = Invite::open(&ready.sealed, &req.passphrase).unwrap();
+    assert!(setup.wait().await.unwrap().success());
+    let target = Target::from_invite(&inv).unwrap();
+    let opts = SignalConnect { my_device_id: inv.client_device_id.unwrap(), answer_timeout: Duration::from_secs(5) };
+    let sock = dir.path().join("server/ssh.sock");
+    let run = || {
+        cmd(&dir).args(["run", "--log", "off", "--listen", &addr.to_string(), "--tcp-only", "--ssh-signaling", "--stun", &req.stun[0]])
+            .stderr(Stdio::piped()).spawn().unwrap()
+    };
+    std::fs::write(&sock, "not a socket").unwrap();
+    assert!(!run().wait().await.unwrap().success());
+    assert_eq!(std::fs::read_to_string(&sock).unwrap(), "not a socket");
+    std::fs::remove_file(&sock).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    let mut daemon = run();
+    let mut log = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    assert!(timeout(Duration::from_secs(5), log.next_line()).await.unwrap().unwrap().unwrap().contains("serving device"));
+    assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+    let status = cmd(&dir).args(["status", "--json"]).output().await.unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&status.stdout).unwrap()["ssh_signaling"], true);
+    let relay = || {
+        let mut child = cmd(&dir).args(["signal", "--json"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let channel = Session::new(join(child.stdout.take().unwrap(), child.stdin.take().unwrap()));
+        (child, channel)
+    };
+    let (mut child, channel) = relay();
+    let c = connect_via(&target, &channel, &opts).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(c.route.peer, addr);
+    assert!(c.client.tcp("127.0.0.1:1").await.is_err());
+    let _stream = c.client.tcp(&tcp.local_addr().unwrap().to_string()).await.unwrap();
+    assert!(cmd(&dir).args(["revoke", &opts.my_device_id]).output().await.unwrap().status.success());
+    let (mut child, channel) = relay();
+    let offer = serde_json::json!({"kind":"offer", "v":1, "session":"aaaaaaaaaaaaaaaa", "from_device":opts.my_device_id,
+        "to_device":inv.server_device_id, "issued_at_ms":0, "addresses":[], "nonce":"", "obfs":""});
+    channel.send(serde_json::to_vec(&offer).unwrap()).await.unwrap();
+    assert_eq!(channel.recv().await.unwrap(), br#"{"error":"denied"}"#);
+    assert!(child.wait().await.unwrap().success());
+    daemon.kill().await.unwrap();
+}
