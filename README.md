@@ -133,6 +133,35 @@ Measure on the target; profiles never relax certificate or device checks.
   unavailable). No addresses, IDs or credentials are included in these
   samples. Keep stderr separate from protocol stdout; ordinary logs may still
   include connection metadata. Use `--log off` to suppress tracing.
+- For short sender-side captures, use `--log hy2::perf=debug` (or
+  `HYSTERIA_RS_LOG=hy2::perf=debug`) on the sending endpoint: server for
+  downloads, client for uploads. This tracing target is off at the default
+  `info` level. Broad `debug` filters also enable it. After authentication it
+  samples each connection about every 250 ms until close, including idle
+  intervals. Keep stderr separate and bound the capture duration.
+
+`session` is a process-local sequence, not a device or QUIC identifier. The
+performance events contain no addresses, credentials, destinations or user
+data. Other startup or tracing messages may contain connection metadata.
+`time_ms` starts at authentication. `tx_Bps` uses the change in Quinn's UDP
+transmit bytes (including control traffic and retransmissions) over the
+actual `interval_us`, **not** application goodput. `sent_packets`,
+`lost_packets` and `lost_bytes` are interval deltas; loss can be declared
+later than the original send. `rtt_us` and `min_rtt_us` are Quinn path RTTs.
+`bbr_min_rtt_us` is BBR's own minimum once sampled. It can rise after a
+delay recheck even when Quinn's lifetime minimum stays unchanged.
+`delayed_rounds` counts consecutive recovery rounds with a large RTT
+increase, substantial loss and lower delivery; it resets on entering a
+recheck. A 250 ms sample can miss a transition.
+
+`bbr_Bps` is the filtered bandwidth estimate in bytes/s. `model_cwnd` is the
+BBR model window and `cwnd` the effective QUIC window in bytes. When
+`recovery=true`, compare `recovery_limit` with `cwnd`. `post_ack_flight` is
+Quinn's in-flight byte count **at the last ACK batch**, not the current
+backlog or BBR replacement credit; check `ack_age_ms` and `app_limited`.
+These three fields are absent before the first batch. If `phase=brutal`,
+the negotiated `brutal_Bps` controls sending, not the background BBR model.
+See the [isolated reconnect lab](docs/INTEROP.md#high-rtt-reconnect-lab).
 
 ## Authentication modes
 
@@ -143,6 +172,68 @@ Measure on the target; profiles never relax certificate or device checks.
 - **Password**: one shared password, compatible with the official
   `auth.type: password`. Revoking means changing the password for everyone;
   it is not device-level authentication.
+
+## Using an existing Hysteria 2 password listener
+
+`server compat` runs a standalone password listener, without devices or
+Realms. Do not bind it to a socket already used by another instance.
+The shared password and ACL apply to **all** its clients.
+
+```sh
+hysteria-rs server compat -c /etc/hysteria/config.yaml --check
+hysteria-rs server compat -c /etc/hysteria/config.yaml --listen 127.0.0.1:14443
+```
+
+`--check` validates the configuration and TLS key without binding. Test on a
+private interface before switching. Omit `--listen` to use the configured
+socket once the previous listener has stopped. Use `--no-gso` for paths
+that cannot deliver UDP segments. Restart after replacing TLS files.
+
+This is a **subset** of the official YAML format: `listen` (IP and port),
+`tls.cert`, `tls.key`, `tls.sniGuard: strict`, `auth.type: password`,
+`auth.password`, optional `disableUDP` and ordered `acl.rules`. A rule has
+`outbound: direct` or `reject` and a `match` such as `cidr("192.0.2.0/24")`
+or an OR of CIDRs using `||`. End with an unconditional rule; prefer `reject`.
+Checks apply to resolved addresses for TCP and UDP. Unknown settings fail
+startup rather than silently changing access. This command doesn't configure
+ACME, device pairing or rendezvous. Keep the original binary, config and
+service definition until existing clients and throughput have been verified.
+
+### Sharing one UDP port with paired devices
+
+With an initialized **devices** identity and a supported password YAML,
+one `server run` process can handle both on the YAML's `listen` address:
+
+```sh
+hysteria-rs --state-dir /path/to/existing-state server run \
+  --proxy-config /etc/hysteria/config.yaml --tcp-only --ssh-signaling --gso auto
+```
+
+Use a private test copy of the YAML with a free port first. The example
+requires Unix for SSH signaling. Use absolute certificate paths. Keep the
+existing state directory, certificate, pairing and Realms registration.
+Do not run another instance against the same state. The command does not
+change the firewall, move clients to a new port or stop the original server.
+
+- Paired clients use the reserved TLS name `hysteria`, their pinned device
+  certificate and individual target lists. `--tcp-only` disables **their**
+  UDP relay, not QUIC, STUN, Realms or SSH signaling.
+- Existing password clients keep the original certificate DNS name, trust,
+  password and endpoint. Their TCP and UDP targets use only the YAML ACL;
+  `disableUDP` controls their UDP relay. No credential fallback is attempted.
+  Revoking a device does not disconnect password clients. UDP destinations
+  given as IPs skip DNS. For hostnames, at most 64 lookups per connection
+  can be pending; excess UDP requests are dropped rather than queued.
+- Missing or unknown SNI is rejected. A proxy certificate also covering
+  `hysteria` is ambiguous and prevents startup. Don't combine this option
+  with `--listen`, `--allow` or `--obfs-file`. Both roles share one QUIC
+  profile, connection limit and idle timer. Check the aggregate client load
+  before setting small limits. A change of port requires updating stored
+  direct addresses; a Realms lookup does not rewrite those addresses.
+- When bound to one interface address or alias, Realms and SSH signaling
+  advertise that address as the host candidate, not the route's preferred
+  source IP. With a wildcard bind the route still selects the host IP.
+  This does not replace the external address learned through STUN.
 
 ## Status
 
