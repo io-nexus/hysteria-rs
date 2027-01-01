@@ -34,6 +34,19 @@ pub struct PunchResult {
 
 /// Run one punch attempt on `sock`. Cancel by dropping the future.
 pub async fn punch(sock: &MuxSocket, local: &[SocketAddr], peer: &[SocketAddr], meta: &PunchMetadata, config: &PunchConfig) -> Result<PunchResult, NatError> {
+    punch_with_timeout_start(sock, local, peer, meta, config, std::future::ready(())).await
+}
+
+/// Start probing immediately, but give the peer its full retry window once
+/// signaling completes. The caller must bound the signaling wait separately.
+pub async fn punch_with_timeout_start(
+    sock: &MuxSocket,
+    local: &[SocketAddr],
+    peer: &[SocketAddr],
+    meta: &PunchMetadata,
+    config: &PunchConfig,
+    start_timeout: impl std::future::Future<Output = ()>,
+) -> Result<PunchResult, NatError> {
     let decoded = meta.decode()?;
     let family = config.family.effective(sock.local_addr()?);
     let cands = candidates(local, peer, family);
@@ -44,17 +57,24 @@ pub async fn punch(sock: &MuxSocket, local: &[SocketAddr], peer: &[SocketAddr], 
     let interval = if config.interval.is_zero() { DEFAULT_INTERVAL } else { config.interval };
     let mut attempt = sock.register_attempt(meta)?;
     let start = tokio::time::Instant::now();
-    let deadline = start + timeout;
-    let mut ticker = tokio::time::interval(interval);
+    let deadline = async {
+        start_timeout.await;
+        tokio::time::sleep(timeout).await;
+    };
+    tokio::pin!(deadline);
+    let mut ticker = tokio::time::interval_at(start + interval, interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        // Like the Go puncher, send the first flight before an inbound hello
+        // can win the select and leave the peer with just our ACK.
+        for c in &cands {
+            let _ = sock
+                .send_raw(&punch::encode(PunchPacketType::Hello, &decoded), *c)
+                .await;
+        }
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return Err(NatError::PunchTimeout),
-            _ = ticker.tick() => {
-                for c in &cands {
-                    let _ = sock.send_raw(&punch::encode(PunchPacketType::Hello, &decoded), *c).await;
-                }
-            }
+            _ = &mut deadline => return Err(NatError::PunchTimeout),
+            _ = ticker.tick() => {}
             ev = attempt.events.recv() => {
                 let Some(ev) = ev else { return Err(NatError::Cancelled) };
                 if ev.packet_type == PunchPacketType::Hello {

@@ -54,14 +54,29 @@ impl ConnectError {
     }
 }
 
-/// The interface address the OS would use to reach `probe`, combined with
-/// the socket's port.
+/// The listener's actual address, or the route to `probe` for a wildcard bind.
 pub fn host_candidate(sock: &MuxSocket, probe: SocketAddr) -> Option<SocketAddr> {
-    let local = sock.local_addr().ok()?;
-    let bind: SocketAddr = if probe.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
-    let s = std::net::UdpSocket::bind(bind).ok()?;
-    s.connect(probe).ok()?;
-    let ip = s.local_addr().ok()?.ip();
+    candidate_for(hy_nat::unmap(sock.local_addr().ok()?), hy_nat::unmap(probe))
+}
+
+fn candidate_for(local: SocketAddr, probe: SocketAddr) -> Option<SocketAddr> {
+    if !hy_nat::Family::Any.effective(local).allows(&probe.ip()) {
+        return None;
+    }
+    // A fresh socket can pick a different interface or the primary IP rather
+    // than the alias on which this QUIC endpoint accepts packets.
+    let ip = if local.ip().is_unspecified() {
+        let bind = if probe.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let s = std::net::UdpSocket::bind(bind).ok()?;
+        s.connect(probe).ok()?;
+        s.local_addr().ok()?.ip()
+    } else {
+        local.ip()
+    };
     if ip.is_unspecified() || ip.is_loopback() && !probe.ip().is_loopback() {
         return None;
     }
@@ -106,4 +121,23 @@ pub async fn connect(sock: &MuxSocket, rv: &RendezvousClient, realm: &str, cfg: 
     let t2 = Instant::now();
     let r = punch(sock, &local, &peer_addrs, &meta, &cfg.punch).await.map_err(ConnectError::Punch)?;
     Ok(ConnectOutcome { peer: r.peer, local_addrs: local, peer_addrs, packet_type: r.packet_type, stun_time, rendezvous_time, punch_time: t2.elapsed() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_candidate_keeps_the_listening_alias() {
+        let alias = "192.0.2.180:443".parse().unwrap();
+        let public = "198.51.100.2:55443".parse().unwrap();
+        let loopback = "127.0.0.1:443".parse().unwrap();
+        assert_eq!(candidate_for(alias, public), Some(alias));
+        assert_eq!(candidate_for(alias, "[::1]:443".parse().unwrap()), None);
+        assert_eq!(candidate_for(loopback, public), None);
+        assert_eq!(
+            candidate_for("0.0.0.0:443".parse().unwrap(), loopback),
+            Some(loopback)
+        );
+    }
 }

@@ -2,7 +2,7 @@
 
 use crate::client::{Event, PunchEvent, RendezvousClient, RendezvousError};
 use crate::connect::gather;
-use hy_nat::{punch, MuxSocket, PunchConfig};
+use hy_nat::{engine::punch_with_timeout_start, MuxSocket, PunchConfig};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 const STUN_CACHE: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone)]
 pub struct RealmServerConfig {
@@ -370,16 +373,39 @@ impl Inner {
             tracing::warn!(%attempt, "punch request without usable addresses");
             return;
         }
+        let started = Instant::now();
         let local = self.fresh_addrs().await;
-        if !local.is_empty() {
-            let strs: Vec<String> = local.iter().map(|a| a.to_string()).collect();
-            if let Err(e) = self.rv.connect_response(&self.realm, &session, &ev.meta.nonce, &strs).await {
-                tracing::debug!(%attempt, error = %e, "connect-response post failed");
+        let gathered = started.elapsed();
+        // The rendezvous releases the client before its HTTP 204 reaches us.
+        // Keep the bounded POST alive even if a valid UDP packet arrives first.
+        let receipt = tokio::sync::Notify::new();
+        let post = async {
+            if !local.is_empty() {
+                let strs: Vec<String> = local.iter().map(|a| a.to_string()).collect();
+                if let Err(e) = self
+                    .rv
+                    .connect_response(&self.realm, &session, &ev.meta.nonce, &strs)
+                    .await
+                {
+                    tracing::debug!(%attempt, error = %e, "connect-response post failed");
+                }
             }
-        }
-        match punch(&self.sock, &local, &peers, &ev.meta, &self.cfg.punch).await {
+            receipt.notify_one();
+            started.elapsed()
+        };
+        let probe = punch_with_timeout_start(
+            &self.sock,
+            &local,
+            &peers,
+            &ev.meta,
+            &self.cfg.punch,
+            receipt.notified(),
+        );
+        let (posted, result) = tokio::join!(post, probe);
+        match result {
             Ok(r) => {
                 self.counters.punch_ok.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(gather_us = gathered.as_micros() as u64, post_us = (posted - gathered).as_micros() as u64, punch_us = r.elapsed.as_micros() as u64, packet = ?r.packet_type, concurrent = true, "realm response timing");
                 tracing::info!(%attempt, peer = %r.peer, elapsed_ms = r.elapsed.as_millis() as u64, "realm punch succeeded");
             }
             Err(e) => {

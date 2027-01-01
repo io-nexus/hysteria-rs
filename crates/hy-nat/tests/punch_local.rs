@@ -91,6 +91,78 @@ async fn salamander_and_caller_sockets_keep_datagram_boundaries() {
 }
 
 #[tokio::test]
+async fn punch_sends_initial_hello_without_a_timer_wakeup() {
+    use hy_nat::punch::{decode, encode, MAX_WIRE_LEN};
+    use hy_nat::PunchPacketType::{Ack, Hello};
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    let mux = sock().await;
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peers = [peer.local_addr().unwrap()];
+    let mut buf = [0; MAX_WIRE_LEN];
+    // Establish write readiness before polling the attempt exactly once.
+    mux.send_raw(b"warm", peers[0]).await.unwrap();
+    let (_, from) = peer.recv_from(&mut buf).await.unwrap();
+    let meta = PunchMetadata::generate();
+    let key = meta.decode().unwrap();
+    let cfg = PunchConfig {
+        interval: Duration::from_secs(3),
+        ..Default::default()
+    };
+    let mut attempt = std::pin::pin!(punch(&mux, &[], &peers, &meta, &cfg));
+    poll_fn(|cx| {
+        assert!(attempt.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    // A queued peer hello must not win select! and suppress our own first flight.
+    let n = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
+        .await
+        .expect("missing initial hello")
+        .unwrap();
+    assert_eq!(decode(&buf[..n], &key), Some(Hello));
+    peer.send_to(&encode(Hello, &key), from).await.unwrap();
+    assert_eq!(attempt.await.unwrap().peer, peers[0]);
+    let n = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode(&buf[..n], &key), Some(Ack));
+}
+
+#[tokio::test]
+async fn punch_retries_after_wrong_nonce() {
+    use hy_nat::punch::{decode, encode, MAX_WIRE_LEN};
+    use hy_nat::PunchPacketType::{Ack, Hello};
+
+    let mux = sock().await;
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peers = [peer.local_addr().unwrap()];
+    let meta = PunchMetadata::generate();
+    let key = meta.decode().unwrap();
+    let mut wrong = key.clone();
+    wrong.nonce[0] ^= 1;
+    let cfg = PunchConfig {
+        timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let reply = async {
+        let mut buf = [0; MAX_WIRE_LEN];
+        for response in [&wrong, &key] {
+            let (n, from) = tokio::time::timeout(cfg.timeout, peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(decode(&buf[..n], &key), Some(Hello));
+            peer.send_to(&encode(Ack, response), from).await.unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(punch(&mux, &[], &peers, &meta, &cfg), reply);
+    assert_eq!(result.unwrap().packet_type, Ack);
+}
+
+#[tokio::test]
 async fn punch_times_out_without_peer() {
     let a = sock().await;
     let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
