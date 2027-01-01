@@ -10,7 +10,7 @@ use quinn::AsyncUdpSocket;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -55,6 +55,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub trait ConnectPolicy: Send + Sync + 'static {
     fn allow_tcp(&self, id: &str, addr: &str) -> bool;
     fn allow_udp(&self, id: &str, addr: &str) -> bool;
+    /// Additional check on the actual dial address, including DNS answers.
+    fn allow_ip(&self, _id: &str, _ip: std::net::IpAddr) -> bool {
+        true
+    }
 }
 
 pub struct AllowAll;
@@ -74,6 +78,8 @@ pub struct ServerConfig {
     pub key: Arc<PrivateKeyDer<'static>>,
     pub authenticator: Arc<dyn Authenticator>,
     pub policy: Arc<dyn ConnectPolicy>,
+    /// Require the ClientHello DNS name to match the configured certificate.
+    pub strict_sni: bool,
     pub quic: QuicConfig,
     pub max_connections: Option<usize>,
     pub disable_udp: bool,
@@ -94,6 +100,7 @@ impl ServerConfig {
             key: Arc::new(key),
             authenticator,
             policy: Arc::new(AllowAll),
+            strict_sni: false,
             quic: QuicConfig::default(),
             max_connections: None,
             disable_udp: false,
@@ -110,14 +117,16 @@ impl ServerConfig {
 /// off (for example after its credential is revoked).
 #[derive(Default)]
 pub struct Sessions {
-    by_id: Mutex<HashMap<String, Vec<quinn::Connection>>>,
+    // None is the secondary password listener. Count it for idle exit and
+    // stats, but never treat its users as individually revocable devices.
+    by_id: Mutex<HashMap<Option<String>, Vec<quinn::Connection>>>,
     changed: tokio::sync::Notify,
 }
 
 impl Sessions {
-    fn add(&self, id: &str, c: quinn::Connection) {
+    fn add(&self, id: Option<&str>, c: quinn::Connection) {
         let mut m = self.by_id.lock().unwrap();
-        let v = m.entry(id.to_string()).or_default();
+        let v = m.entry(id.map(str::to_owned)).or_default();
         v.retain(|c| c.close_reason().is_none());
         v.push(c);
         self.changed.notify_one();
@@ -138,14 +147,14 @@ impl Sessions {
         }
     }
 
-    /// Identities with at least one open connection.
+    /// Primary identities with at least one open connection.
     pub fn identities(&self) -> Vec<String> {
         let mut m = self.by_id.lock().unwrap();
         m.retain(|_, v| {
             v.retain(|c| c.close_reason().is_none());
             !v.is_empty()
         });
-        m.keys().cloned().collect()
+        m.keys().flatten().cloned().collect()
     }
 
     /// Per-connection transport counters for live, authenticated sessions.
@@ -158,7 +167,12 @@ impl Sessions {
 
     /// Close every connection of `id`. Returns how many were closed.
     pub fn disconnect(&self, id: &str) -> usize {
-        let v = self.by_id.lock().unwrap().remove(id).unwrap_or_default();
+        let v = self
+            .by_id
+            .lock()
+            .unwrap()
+            .remove(&Some(id.to_owned()))
+            .unwrap_or_default();
         let n = v.iter().filter(|c| c.close_reason().is_none()).count();
         for c in v {
             c.close(0x107u32.into(), b"");
@@ -171,6 +185,7 @@ pub struct Server {
     endpoint: quinn::Endpoint,
     crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
     cfg: Arc<ServerConfig>,
+    proxy: Option<Arc<ServerConfig>>,
     sessions: Arc<Sessions>,
 }
 
@@ -181,17 +196,66 @@ impl Server {
         Self::with_socket(cfg, runtime.wrap_udp_socket(sock)?)
     }
 
-    pub fn with_socket(cfg: ServerConfig, socket: Arc<dyn AsyncUdpSocket>) -> Result<Server, Error> {
-        let tls = crate::tls::server_config(cfg.cert_chain.clone(), cfg.key.clone_key()).map_err(|e| Error::Tls(e.to_string()))?;
-        let crypto = Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| Error::Tls(e.to_string()))?);
+    pub fn with_socket(
+        cfg: ServerConfig,
+        socket: Arc<dyn AsyncUdpSocket>,
+    ) -> Result<Server, Error> {
+        Self::with_socket_and_proxy(cfg, socket, None)
+    }
+
+    /// One QUIC endpoint and resource budget. The optional second TLS identity
+    /// has its own authentication, ACL, bandwidth and UDP relay settings.
+    pub fn with_socket_and_proxy(
+        cfg: ServerConfig,
+        socket: Arc<dyn AsyncUdpSocket>,
+        proxy: Option<ServerConfig>,
+    ) -> Result<Server, Error> {
+        let mut tls = crate::tls::server_config(cfg.cert_chain.clone(), cfg.key.clone_key())
+            .map_err(|e| Error::Tls(e.to_string()))?;
+        if cfg.strict_sni {
+            crate::tls::require_sni(&mut tls);
+        }
+        if let Some(other) = &proxy {
+            crate::tls::share_proxy(&mut tls, other).map_err(|e| Error::Tls(e.to_string()))?;
+        }
+        let random = tls.crypto_provider().secure_random;
+        let crypto = Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+                .map_err(|e| Error::Tls(e.to_string()))?,
+        );
         let mut base = quinn::ServerConfig::with_crypto(crypto.clone());
         if let Some(limit) = cfg.max_connections {
             base.max_incoming(limit);
         }
         base.transport_config(Arc::new(cfg.quic.transport(CongestionHandle::default())));
-        let runtime = quinn::default_runtime().ok_or_else(|| Error::Connect("no async runtime".into()))?;
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(base), socket, runtime)?;
-        Ok(Server { endpoint, crypto, cfg: Arc::new(cfg), sessions: Default::default() })
+        let runtime =
+            quinn::default_runtime().ok_or_else(|| Error::Connect("no async runtime".into()))?;
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(base),
+            socket,
+            runtime,
+        )?;
+        // AWS-LC's first entropy collection can take seconds on ARM routers.
+        // Overlap it with registration, off the async workers. Never cache or
+        // reuse the sample: every handshake still calls the provider itself.
+        tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            match random.fill(&mut [0; 1]) {
+                Ok(()) => tracing::debug!(
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    "TLS random source ready"
+                ),
+                Err(_) => tracing::warn!("TLS random source warm-up failed"),
+            }
+        });
+        Ok(Server {
+            endpoint,
+            crypto,
+            cfg: Arc::new(cfg),
+            proxy: proxy.map(Arc::new),
+            sessions: Default::default(),
+        })
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -219,12 +283,13 @@ impl Server {
             let mut sc = quinn::ServerConfig::with_crypto(self.crypto.clone());
             sc.transport_config(Arc::new(self.cfg.quic.transport(cc.clone())));
             let cfg = self.cfg.clone();
+            let proxy = self.proxy.clone();
             let sessions = self.sessions.clone();
             match incoming.accept_with(Arc::new(sc)) {
                 Ok(connecting) => {
                     tokio::spawn(async move {
                         match connecting.await {
-                            Ok(conn) => handle_conn(conn, cfg, cc, sessions).await,
+                            Ok(conn) => handle_conn(conn, cfg, proxy, cc, sessions).await,
                             Err(e) => tracing::debug!(error = %e, "handshake failed"),
                         }
                     });
@@ -243,15 +308,49 @@ struct ConnState {
     conn: quinn::Connection,
     sessions: Arc<Sessions>,
     cfg: Arc<ServerConfig>,
+    is_proxy: bool,
     cc: CongestionHandle,
     id: OnceLock<String>,
     auth_lock: tokio::sync::Mutex<()>,
 }
 
-async fn handle_conn(conn: quinn::Connection, cfg: Arc<ServerConfig>, cc: CongestionHandle, sessions: Arc<Sessions>) {
+async fn handle_conn(
+    conn: quinn::Connection,
+    cfg: Arc<ServerConfig>,
+    proxy: Option<Arc<ServerConfig>>,
+    cc: CongestionHandle,
+    sessions: Arc<Sessions>,
+) {
+    // Bind the entire connection to the same SNI used for TLS. Never try the
+    // other authenticator on a rejection or on a second HTTP/3 auth stream.
+    let (cfg, is_proxy) = if let Some(other) = proxy {
+        let name = conn
+            .handshake_data()
+            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|data| data.server_name);
+        let Some(name) = name else {
+            conn.close(crate::CLOSE_PROTOCOL_ERROR.into(), b"missing SNI");
+            return;
+        };
+        if name.eq_ignore_ascii_case(crate::tls::DEVICE_SNI) {
+            (cfg, false)
+        } else {
+            (other, true)
+        }
+    } else {
+        (cfg, false)
+    };
     let remote = conn.remote_address();
     tracing::debug!(%remote, "QUIC connection established");
-    let st = Arc::new(ConnState { conn: conn.clone(), sessions, cfg, cc, id: OnceLock::new(), auth_lock: Default::default() });
+    let st = Arc::new(ConnState {
+        conn: conn.clone(),
+        sessions,
+        cfg,
+        is_proxy,
+        cc,
+        id: OnceLock::new(),
+        auth_lock: Default::default(),
+    });
 
     // Our control stream; it must stay open for the life of the connection.
     let control = async {
@@ -347,7 +446,8 @@ async fn handle_http(st: &Arc<ConnState>, headers: &[(String, String)], mut send
                     st.cc.set_brutal(tx);
                     crate::congestion::perf::watch(&st.conn, "server");
                     tracing::info!(remote = %st.conn.remote_address(), id = %id, tx_bps = tx, "client authenticated");
-                    st.sessions.add(&id, st.conn.clone());
+                    st.sessions
+                        .add((!st.is_proxy).then_some(id.as_str()), st.conn.clone());
                     let _ = st.id.set(id);
                     if !st.cfg.disable_udp {
                         tokio::spawn(serve_udp(st.clone()));
@@ -396,7 +496,21 @@ async fn handle_tcp(st: &Arc<ConnState>, id: String, mut send: quinn::SendStream
         let _ = send.finish();
         return;
     }
-    let dial = tokio::time::timeout(st.cfg.dial_timeout, tokio::net::TcpStream::connect(addr.as_str())).await;
+    let dial = tokio::time::timeout(st.cfg.dial_timeout, async {
+        // Never resolve a checked hostname a second time at connect().
+        let allowed: Vec<_> = tokio::net::lookup_host(addr.as_str())
+            .await?
+            .filter(|a| st.cfg.policy.allow_ip(&id, a.ip().to_canonical()))
+            .collect();
+        if allowed.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "target not allowed",
+            ));
+        }
+        tokio::net::TcpStream::connect(allowed.as_slice()).await
+    })
+    .await;
     let mut target = match dial {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
@@ -423,29 +537,48 @@ async fn handle_tcp(st: &Arc<ConnState>, id: String, mut send: quinn::SendStream
 
 struct UdpSess {
     sock: Arc<UdpSocket>,
+    ipv6: bool,
     defrag: Defragger,
     last: Arc<AtomicU64>,
+}
+
+async fn send_udp(sock: &UdpSocket, ipv6: bool, dst: SocketAddr, data: &[u8]) {
+    let dst = match (ipv6, dst) {
+        (true, SocketAddr::V4(v4)) => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
+        (_, d) => d,
+    };
+    if matches!(sock.try_send_to(data, dst), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
+        let _ = sock.send_to(data, dst).await;
+    }
 }
 
 async fn serve_udp(st: Arc<ConnState>) {
     let id = st.id.get().cloned().unwrap_or_default();
     let sessions: Arc<Mutex<HashMap<u32, UdpSess>>> = Default::default();
+    let dns = Arc::new(tokio::sync::Semaphore::new(64));
     let epoch = Instant::now();
     while let Ok(d) = st.conn.read_datagram().await {
         let Ok(m) = UdpMessage::decode(&d) else { continue };
         let sid = m.session_id;
-        let existing = {
+        let (existing, m) = {
             let mut s = sessions.lock().unwrap();
-            s.get_mut(&sid).map(|sess| (sess.defrag.feed(m.clone()), sess.sock.clone(), sess.last.clone()))
+            match s.get_mut(&sid) {
+                Some(sess) => {
+                    let Some(msg) = sess.defrag.feed(m) else {
+                        continue;
+                    };
+                    (Some((sess.sock.clone(), sess.ipv6, sess.last.clone())), msg)
+                }
+                None => (None, m),
+            }
         };
-        let (msg, sock, last) = match existing {
-            Some((Some(msg), sock, last)) => (msg, sock, last),
-            Some((None, _, _)) => continue, // fragment buffered
+        let (msg, sock, ipv6, last) = match existing {
+            Some((sock, ipv6, last)) => (m, sock, ipv6, last),
             None => {
-                let sock = match UdpSocket::bind("[::]:0").await {
-                    Ok(s) => s,
+                let (sock, ipv6) = match UdpSocket::bind("[::]:0").await {
+                    Ok(s) => (s, true),
                     Err(_) => match UdpSocket::bind("0.0.0.0:0").await {
-                        Ok(s) => s,
+                        Ok(s) => (s, false),
                         Err(_) => continue,
                     },
                 };
@@ -453,10 +586,24 @@ async fn serve_udp(st: Arc<ConnState>) {
                 let last = Arc::new(AtomicU64::new(epoch.elapsed().as_secs()));
                 let mut defrag = Defragger::default();
                 let first = defrag.feed(m);
-                sessions.lock().unwrap().insert(sid, UdpSess { sock: sock.clone(), defrag, last: last.clone() });
-                tokio::spawn(udp_receive_loop(st.clone(), sessions.clone(), sid, sock.clone(), last.clone(), epoch));
+                sessions.lock().unwrap().insert(
+                    sid,
+                    UdpSess {
+                        sock: sock.clone(),
+                        ipv6,
+                        defrag,
+                        last: last.clone(),
+                    },
+                );
+                let receiver = udp_receive_loop(st.clone(), sid, sock.clone(), last.clone(), epoch);
+                let conn = st.conn.clone();
+                let sessions = sessions.clone();
+                tokio::spawn(async move {
+                    tokio::select! { _ = conn.closed() => {}, _ = receiver => {} }
+                    sessions.lock().unwrap().remove(&sid);
+                });
                 match first {
-                    Some(msg) => (msg, sock, last),
+                    Some(msg) => (msg, sock, ipv6, last),
                     None => continue,
                 }
             }
@@ -465,24 +612,48 @@ async fn serve_udp(st: Arc<ConnState>) {
             tracing::warn!(id = %id, target = %msg.addr, "UDP target not allowed for this identity");
             continue;
         }
-        last.store(epoch.elapsed().as_secs(), Ordering::Relaxed);
-        let target = msg.addr.clone();
+        // Numeric destinations need neither a lookup nor a task per packet.
+        if let Ok(dst) = msg.addr.parse::<SocketAddr>() {
+            if st.cfg.policy.allow_ip(&id, dst.ip().to_canonical()) {
+                last.store(epoch.elapsed().as_secs(), Ordering::Relaxed);
+                send_udp(&sock, ipv6, dst, &msg.data).await;
+            }
+            continue;
+        }
+        // A slow resolver must not stall unrelated sessions or grow an
+        // unbounded queue of DNS tasks on the same QUIC connection.
+        let Ok(permit) = dns.clone().try_acquire_owned() else {
+            continue;
+        };
+        let st = st.clone();
+        let id = id.clone();
         tokio::spawn(async move {
-            if let Ok(Some(dst)) = tokio::net::lookup_host(target.as_str()).await.map(|mut i| i.next()) {
-                let dst = match (sock.local_addr().map(|a| a.is_ipv6()), dst) {
-                    (Ok(true), SocketAddr::V4(v4)) => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
-                    (_, d) => d,
-                };
-                let _ = sock.send_to(&msg.data, dst).await;
+            let _permit = permit;
+            let lookup = tokio::net::lookup_host(msg.addr.as_str());
+            let Ok(Ok(mut addrs)) = tokio::time::timeout(st.cfg.dial_timeout, lookup).await else {
+                return;
+            };
+            if st.conn.close_reason().is_some() {
+                return;
+            }
+            if let Some(dst) = addrs.find(|a| st.cfg.policy.allow_ip(&id, a.ip().to_canonical())) {
+                last.store(epoch.elapsed().as_secs(), Ordering::Relaxed);
+                send_udp(&sock, ipv6, dst, &msg.data).await;
             }
         });
     }
     sessions.lock().unwrap().clear();
 }
 
-async fn udp_receive_loop(st: Arc<ConnState>, sessions: Arc<Mutex<HashMap<u32, UdpSess>>>, sid: u32, sock: Arc<UdpSocket>, last: Arc<AtomicU64>, epoch: Instant) {
+async fn udp_receive_loop(
+    st: Arc<ConnState>,
+    sid: u32,
+    sock: Arc<UdpSocket>,
+    last: Arc<AtomicU64>,
+    epoch: Instant,
+) {
     let idle = st.cfg.udp_idle_timeout;
-    let pid = AtomicU16::new(0);
+    let mut pid = 0u16;
     let mut buf = vec![0u8; hy2_proto::MAX_UDP_SIZE];
     loop {
         match tokio::time::timeout(idle, sock.recv_from(&mut buf)).await {
@@ -492,7 +663,15 @@ async fn udp_receive_loop(st: Arc<ConnState>, sessions: Arc<Mutex<HashMap<u32, U
                     SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped().map(|v4| SocketAddr::new(v4.into(), v6.port())).unwrap_or(from),
                     f => f,
                 };
-                let msg = UdpMessage { session_id: sid, packet_id: pid.fetch_add(1, Ordering::Relaxed), frag_id: 0, frag_count: 1, addr: from.to_string(), data: buf[..n].to_vec() };
+                let msg = UdpMessage {
+                    session_id: sid,
+                    packet_id: pid,
+                    frag_id: 0,
+                    frag_count: 1,
+                    addr: from.to_string(),
+                    data: buf[..n].to_vec(),
+                };
+                pid = pid.wrapping_add(1);
                 if let Err(Error::Closed(_)) = udp::send_message(&st.conn, msg) {
                     break;
                 }
@@ -505,5 +684,4 @@ async fn udp_receive_loop(st: Arc<ConnState>, sessions: Arc<Mutex<HashMap<u32, U
             }
         }
     }
-    sessions.lock().unwrap().remove(&sid);
 }

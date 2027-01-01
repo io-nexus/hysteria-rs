@@ -119,11 +119,53 @@ fn store_runtime(id: &ServerIdentity, session: Option<&str>) {
 }
 
 /// Start serving with a persistent identity.
-pub async fn serve(identity: &ServerIdentity, opts: ServeOptions) -> Result<RunningServer, ServeError> {
-    let salamander = opts.salamander.as_deref().map(hy2_proto::salamander::Salamander::new).transpose().map_err(|e| ServeError::Config(e.to_string()))?;
-    let mux = MuxSocket::bind(opts.listen, MuxSocketConfig { salamander, ..Default::default() }).await?;
-    let chain = vec![CertificateDer::from(pem_der(identity.cert_pem(), "CERTIFICATE").ok_or_else(|| ServeError::Config("certificate unreadable".into()))?)];
-    let key = PrivateKeyDer::try_from(pem_der(identity.key_pem().expose(), "PRIVATE KEY").ok_or_else(|| ServeError::Config("key unreadable".into()))?).map_err(|e| ServeError::Config(e.to_string()))?;
+pub async fn serve(
+    identity: &ServerIdentity,
+    opts: ServeOptions,
+) -> Result<RunningServer, ServeError> {
+    serve_with_proxy(identity, opts, None).await
+}
+
+/// Add an independent password proxy on the device's UDP socket, without
+/// registering a second realm or sharing device credentials with the proxy.
+pub async fn serve_with_proxy(
+    identity: &ServerIdentity,
+    opts: ServeOptions,
+    proxy: Option<hy2::ServerConfig>,
+) -> Result<RunningServer, ServeError> {
+    if proxy.is_some()
+        && (identity.auth_mode() != AuthMode::Devices
+            || opts.salamander.is_some()
+            || !opts.shared_allow.is_empty())
+    {
+        return Err(ServeError::Config(
+            "a shared proxy requires device authentication without obfs or shared allow rules"
+                .into(),
+        ));
+    }
+    let salamander = opts
+        .salamander
+        .as_deref()
+        .map(hy2_proto::salamander::Salamander::new)
+        .transpose()
+        .map_err(|e| ServeError::Config(e.to_string()))?;
+    let mux = MuxSocket::bind(
+        opts.listen,
+        MuxSocketConfig {
+            salamander,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let chain = vec![CertificateDer::from(
+        pem_der(identity.cert_pem(), "CERTIFICATE")
+            .ok_or_else(|| ServeError::Config("certificate unreadable".into()))?,
+    )];
+    let key = PrivateKeyDer::try_from(
+        pem_der(identity.key_pem().expose(), "PRIVATE KEY")
+            .ok_or_else(|| ServeError::Config("key unreadable".into()))?,
+    )
+    .map_err(|e| ServeError::Config(e.to_string()))?;
 
     let (authenticator, policy, devices): (Arc<dyn hy2::Authenticator>, Arc<dyn hy2::ConnectPolicy>, _) = match identity.auth_mode() {
         AuthMode::Devices => {
@@ -141,7 +183,11 @@ pub async fn serve(identity: &ServerIdentity, opts: ServeOptions) -> Result<Runn
     cfg.quic = opts.quic.clone();
     cfg.max_connections = opts.max_connections;
     cfg.disable_udp = opts.disable_udp;
-    let server = Arc::new(hy2::Server::with_socket(cfg, mux.quic_socket())?);
+    let server = Arc::new(hy2::Server::with_socket_and_proxy(
+        cfg,
+        mux.quic_socket(),
+        proxy,
+    )?);
 
     let realm = match (opts.realm, identity.realm()) {
         (true, Some(r)) => {

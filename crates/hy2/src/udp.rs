@@ -10,16 +10,20 @@ use tokio::sync::mpsc;
 /// Send `msg` as one or more datagrams, fragmenting to the connection's
 /// current maximum datagram size.
 pub fn send_message(conn: &quinn::Connection, msg: UdpMessage) -> Result<(), crate::Error> {
-    let max = conn.max_datagram_size().ok_or_else(|| crate::Error::Protocol("peer does not accept QUIC datagrams".into()))?;
-    for f in msg.fragment(max) {
-        match conn.send_datagram(Bytes::from(f.encode())) {
-            Ok(()) => {}
-            Err(quinn::SendDatagramError::TooLarge) => {}
-            Err(quinn::SendDatagramError::ConnectionLost(e)) => return Err(crate::Error::Closed(e.to_string())),
-            Err(e) => return Err(crate::Error::Protocol(e.to_string())),
+    let max = conn
+        .max_datagram_size()
+        .ok_or_else(|| crate::Error::Protocol("peer does not accept QUIC datagrams".into()))?;
+    let send = |f: UdpMessage| match conn.send_datagram(Bytes::from(f.encode())) {
+        Ok(()) | Err(quinn::SendDatagramError::TooLarge) => Ok(()),
+        Err(quinn::SendDatagramError::ConnectionLost(e)) => {
+            Err(crate::Error::Closed(e.to_string()))
         }
+        Err(e) => Err(crate::Error::Protocol(e.to_string())),
+    };
+    if msg.header_size() + msg.data.len() <= max {
+        return send(msg);
     }
-    Ok(())
+    msg.fragment(max).into_iter().try_for_each(send)
 }
 
 /// Client side: sessions keyed by session ID.

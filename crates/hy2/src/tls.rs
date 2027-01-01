@@ -92,6 +92,68 @@ pub fn server_config(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'st
     Ok(cfg)
 }
 
+#[derive(Debug)]
+struct StrictSni(Arc<dyn rustls::server::ResolvesServerCert>);
+
+impl rustls::server::ResolvesServerCert for StrictSni {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let name = ServerName::try_from(hello.server_name()?.to_owned()).ok()?;
+        let key = self.0.resolve(hello)?;
+        let leaf = rustls::server::ParsedCertificate::try_from(key.end_entity_cert().ok()?).ok()?;
+        rustls::client::verify_server_name(&leaf, &name).ok()?;
+        Some(key)
+    }
+}
+
+pub(crate) fn require_sni(cfg: &mut rustls::ServerConfig) {
+    cfg.cert_resolver = Arc::new(StrictSni(cfg.cert_resolver.clone()));
+}
+
+/// Device invites use this name with a pinned certificate, even when the
+/// administrator issued that certificate with a custom subject name.
+pub const DEVICE_SNI: &str = "hysteria";
+
+#[derive(Debug)]
+struct SharedSni {
+    device: Arc<dyn rustls::server::ResolvesServerCert>,
+    proxy: StrictSni,
+}
+
+impl rustls::server::ResolvesServerCert for SharedSni {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        if hello.server_name()?.eq_ignore_ascii_case(DEVICE_SNI) {
+            self.device.resolve(hello)
+        } else {
+            self.proxy.resolve(hello)
+        }
+    }
+}
+
+pub(crate) fn share_proxy(
+    cfg: &mut rustls::ServerConfig,
+    proxy: &crate::ServerConfig,
+) -> Result<(), rustls::Error> {
+    let tls = server_config(proxy.cert_chain.clone(), proxy.key.clone_key())?;
+    let leaf = rustls::server::ParsedCertificate::try_from(&proxy.cert_chain[0])?;
+    if rustls::client::verify_server_name(&leaf, &ServerName::try_from(DEVICE_SNI).unwrap()).is_ok()
+    {
+        return Err(rustls::Error::General(
+            "proxy certificate overlaps the reserved device SNI".into(),
+        ));
+    }
+    cfg.cert_resolver = Arc::new(SharedSni {
+        device: cfg.cert_resolver.clone(),
+        proxy: StrictSni(tls.cert_resolver),
+    });
+    Ok(())
+}
+
 /// A freshly generated self-signed ECDSA P-256 certificate.
 pub struct SelfSigned {
     pub cert_der: Vec<u8>,

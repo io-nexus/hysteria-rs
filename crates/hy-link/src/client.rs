@@ -102,7 +102,7 @@ impl Target {
             device_id: inv.server_device_id.clone(),
             cert_sha256: pin,
             auth: inv.auth.clone(),
-            sni: "hysteria".into(),
+            sni: hy2::tls::DEVICE_SNI.into(),
             direct: inv.direct.clone(),
             realm,
             stun_servers: if inv.stun.is_empty() { hy_nat::stun::DEFAULT_SERVERS.iter().map(|s| s.to_string()).collect() } else { inv.stun.clone() },

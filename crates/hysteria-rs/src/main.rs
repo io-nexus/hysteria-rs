@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod compat;
 mod resources;
 mod setup;
 #[cfg(unix)]
@@ -56,6 +57,19 @@ enum AuthArg {
 
 #[derive(Subcommand)]
 enum ServerCmd {
+    /// Serve an existing password/TLS Hysteria 2 YAML configuration, without device state.
+    Compat {
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Validate configuration and TLS keys without listening.
+        #[arg(long)]
+        check: bool,
+        /// Override only the bind address, e.g. for a parallel acceptance test.
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        #[arg(long)]
+        no_gso: bool,
+    },
     /// Pair over a private application channel; exchange one JSON line each way.
     #[command(group(clap::ArgGroup::new("runtime").multiple(true).requires("temporary")
         .args(["profile", "no_gso", "gso", "idle_exit_secs", "max_connections", "resource_stats"])))]
@@ -112,9 +126,12 @@ enum ServerCmd {
         resources: Resources,
         #[arg(long, default_value = "0.0.0.0:0")]
         listen: SocketAddr,
+        /// Share the password proxy's YAML listen address, preserving its TLS, ACL and UDP policy.
+        #[arg(long, conflicts_with_all = ["listen", "obfs_file", "allow"])]
+        proxy_config: Option<PathBuf>,
         #[arg(long)]
         no_realm: bool,
-        /// Only expose TCP targets; disable UDP relay.
+        /// Disable UDP relay for the primary identity only (proxy YAML uses disableUDP).
         #[arg(long)]
         tcp_only: bool,
         /// Accept SSH signaling via a private local socket (Unix, device authentication only).
@@ -345,6 +362,12 @@ fn main() -> Result<()> {
 async fn execute(cli: Cli) -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new(&cli.log)).with_writer(std::io::stderr).init();
     match &cli.cmd {
+        Cmd::Server(ServerCmd::Compat {
+            config,
+            check,
+            listen,
+            no_gso,
+        }) => compat::run(config, *check, *listen, *no_gso).await,
         Cmd::Server(c) => server(&cli, c).await,
         Cmd::Client(c) => client(&cli, c).await,
         Cmd::StunServer { listen } => {
@@ -392,6 +415,7 @@ async fn echo(listen: SocketAddr) -> Result<()> {
 async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
     let dir = state_dir(cli, "server")?;
     match c {
+        ServerCmd::Compat { .. } => unreachable!("compat does not use a state directory"),
         ServerCmd::Setup { temporary, existing, listen, resources, .. } => setup::run(&dir, *temporary, *existing, *listen, resources).await,
         #[cfg(unix)]
         ServerCmd::Signal { .. } => ssh_signal::relay(&dir).await,
@@ -448,9 +472,28 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
             }
             Ok(())
         }
-        ServerCmd::Run { listen, no_realm, tcp_only, ssh_signaling, stun, no_host_candidates, obfs_file, allow, heartbeat_secs, resources } => {
+        ServerCmd::Run {
+            listen,
+            proxy_config,
+            no_realm,
+            tcp_only,
+            ssh_signaling,
+            stun,
+            no_host_candidates,
+            obfs_file,
+            allow,
+            heartbeat_secs,
+            resources,
+        } => {
             let id = ServerIdentity::load(&dir)?;
             let mut opts = ServeOptions { listen: *listen, realm: !no_realm, disable_udp: *tcp_only, host_candidates: !no_host_candidates, shared_allow: allow.clone(), heartbeat_interval: heartbeat_secs.map(Duration::from_secs), ..Default::default() };
+            let proxy = if let Some(path) = proxy_config {
+                let (addr, config) = compat::load(path)?;
+                opts.listen = addr;
+                Some(config)
+            } else {
+                None
+            };
             if !stun.is_empty() {
                 opts.stun_servers = stun.clone();
             }
@@ -462,7 +505,7 @@ async fn server(cli: &Cli, c: &ServerCmd) -> Result<()> {
             let servers = opts.stun_servers.clone();
             #[cfg(not(unix))]
             if *ssh_signaling { bail!("SSH signaling requires Unix"); }
-            let running = hy_link::serve(&id, opts).await?;
+            let running = hy_link::server::serve_with_proxy(&id, opts, proxy).await?;
             #[cfg(unix)]
             let _bridge = if *ssh_signaling {
                 let responder = running.signal_responder(id.device_id(), servers).with_host_candidates(!no_host_candidates);

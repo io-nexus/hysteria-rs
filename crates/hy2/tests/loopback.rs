@@ -1,40 +1,12 @@
+mod common;
+
+use common::{cert, echo_tcp, start};
 use hy2::server::{PasswordAuth, UserPassAuth};
 use hy2::{Client, ClientConfig, Server, ServerConfig, ServerVerify, Stage};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-fn cert() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, [u8; 32]) {
-    let ss = hy2::tls::generate_self_signed(&["hysteria-rs.test".into()]).unwrap();
-    let pin = hy2::tls::cert_sha256(&ss.cert_der);
-    (vec![CertificateDer::from(ss.cert_der)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ss.key_der)), pin)
-}
-
-async fn start(auth: Arc<dyn hy2::Authenticator>) -> (Arc<Server>, SocketAddr, [u8; 32]) {
-    let (chain, key, pin) = cert();
-    let srv = Arc::new(Server::bind(ServerConfig::new(chain, key, auth), "127.0.0.1:0".parse().unwrap()).await.unwrap());
-    let addr = srv.local_addr().unwrap();
-    let s = srv.clone();
-    tokio::spawn(async move { s.serve().await });
-    (srv, addr, pin)
-}
-
-async fn echo_tcp() -> SocketAddr {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a = l.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut s, _) = l.accept().await.unwrap();
-            tokio::spawn(async move {
-                let (mut r, mut w) = s.split();
-                let _ = tokio::io::copy(&mut r, &mut w).await;
-            });
-        }
-    });
-    a
-}
 
 async fn echo_udp() -> SocketAddr {
     let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -75,7 +47,9 @@ async fn stalled_handshake_counts_toward_limit_but_not_idle_liveness() {
             if from == addr { break; }
             relay.send_to(&buf[..n], addr).await.unwrap();
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(server.open_connections(), 1);
     assert_eq!(server.sessions().authenticated_count(), 0);
     assert!(timeout(limit, Client::connect(addr, &client())).await.unwrap().is_err());
@@ -83,6 +57,114 @@ async fn stalled_handshake_counts_toward_limit_but_not_idle_liveness() {
     pending.abort();
     server.close();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn strict_sni_and_resolved_acl_precede_forwarding() {
+    struct RejectLocal;
+    impl hy2::ConnectPolicy for RejectLocal {
+        fn allow_tcp(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn allow_udp(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn allow_ip(&self, _: &str, ip: std::net::IpAddr) -> bool {
+            !ip.is_loopback()
+        }
+    }
+    let (chain, key, pin) = cert();
+    let mut cfg = ServerConfig::new(chain, key, Arc::new(PasswordAuth("pw".into())));
+    cfg.strict_sni = true;
+    cfg.policy = Arc::new(RejectLocal);
+    let server = Arc::new(
+        Server::bind(cfg, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap(),
+    );
+    let addr = server.local_addr().unwrap();
+    let server_task = server.clone();
+    tokio::spawn(async move { server_task.serve().await });
+    let config = |name| ClientConfig::new(name, ServerVerify::Pin(pin), "pw");
+    assert!(Client::connect(addr, &config("wrong.test")).await.is_err());
+    let c = Client::connect(addr, &config("hysteria-rs.test"))
+        .await
+        .unwrap();
+    let port = echo_tcp().await.port();
+    for host in ["localhost", "127.0.0.1", "[::ffff:127.0.0.1]"] {
+        let err = c.tcp(&format!("{host}:{port}")).await.err().unwrap();
+        assert!(err.to_string().contains("target not allowed"));
+    }
+    let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp = c.udp().unwrap();
+    for host in ["localhost", "127.0.0.1", "[::ffff:127.0.0.1]"] {
+        udp.send(
+            b"denied",
+            &format!("{host}:{}", listener.local_addr().unwrap().port()),
+        )
+        .unwrap();
+    }
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        listener.recv(&mut [0; 16])
+    )
+    .await
+    .is_err());
+    server.close();
+}
+
+#[tokio::test]
+async fn udp_hostname_and_literal_share_a_session_released_on_close() {
+    use tokio::time::{timeout, Duration};
+    struct OnlyV4;
+    impl hy2::ConnectPolicy for OnlyV4 {
+        fn allow_tcp(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn allow_udp(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn allow_ip(&self, _: &str, ip: std::net::IpAddr) -> bool {
+            ip.is_ipv4() && ip.is_loopback()
+        }
+    }
+    let (chain, key, pin) = cert();
+    let mut cfg = ServerConfig::new(chain, key, Arc::new(PasswordAuth("pw".into())));
+    cfg.policy = Arc::new(OnlyV4);
+    let server = Server::bind(cfg, "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(async move { server.serve().await });
+    let client = Client::connect(
+        addr,
+        &ClientConfig::new("test", ServerVerify::Pin(pin), "pw"),
+    )
+    .await
+    .unwrap();
+    let udp = client.udp().unwrap();
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut from = None;
+    for host in ["localhost", "127.0.0.1", "[::ffff:127.0.0.1]"] {
+        udp.send(
+            b"packet",
+            &format!("{host}:{}", socket.local_addr().unwrap().port()),
+        )
+        .unwrap();
+        let (_, peer) = timeout(Duration::from_secs(3), socket.recv_from(&mut [0; 16]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*from.get_or_insert(peer), peer);
+    }
+    client.close();
+    // Closing QUIC must release the server relay port before the 60 s UDP timeout.
+    let port = from.unwrap().port();
+    timeout(Duration::from_secs(3), async {
+        while std::net::UdpSocket::bind(("0.0.0.0", port)).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
 }
 
 #[tokio::test]
