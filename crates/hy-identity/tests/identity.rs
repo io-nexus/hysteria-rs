@@ -43,27 +43,74 @@ fn concurrent_initialisation_yields_one_identity() {
 
 #[test]
 fn concurrent_processes_yield_one_identity() {
+    check_concurrent_processes(false);
+}
+
+#[test]
+fn concurrent_processes_with_serial_harness() {
+    // With a single test thread, libtest prefixes the helper's first stdout line.
+    check_concurrent_processes(true);
+}
+
+fn check_concurrent_processes(serial_harness: bool) {
     // Separate processes share nothing but the file system.
     let d = tempfile::tempdir().unwrap();
     let exe = std::env::current_exe().unwrap();
-    let children: Vec<_> = (0..4)
-        .map(|_| std::process::Command::new(&exe).args(["--exact", "child_process_helper", "--nocapture"]).env("HY_ID_DIR", d.path()).stdout(std::process::Stdio::piped()).spawn().unwrap())
+    let results: Vec<_> = (0..4)
+        .map(|n| d.path().join(format!("result-{n}")))
         .collect();
-    let mut ids = Vec::new();
-    for c in children {
-        let out = c.wait_with_output().unwrap();
-        let s = String::from_utf8_lossy(&out.stdout);
-        let line = s.lines().find(|l| l.starts_with("ID=")).expect("child printed id").to_string();
-        ids.push(line);
+    let children: Vec<_> = results
+        .iter()
+        .map(|result| {
+            let mut cmd = std::process::Command::new(&exe);
+            if serial_harness {
+                cmd.env("RUST_TEST_THREADS", "1");
+            }
+            cmd.args(["--exact", "child_process_helper", "--nocapture"])
+                .env("HY_ID_DIR", d.path())
+                .env("HY_ID_RESULT", result)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+        })
+        .collect();
+
+    // Reap every child before any assertion can drop the shared tempdir.
+    let statuses: Vec<_> = children
+        .into_iter()
+        .map(|child| child.and_then(|mut c| c.wait()))
+        .collect();
+    for status in statuses {
+        assert!(status.unwrap().success());
     }
-    assert!(ids.windows(2).all(|w| w[0] == w[1]), "{ids:?}");
+
+    let saved = ServerIdentity::load(d.path()).unwrap();
+    let mut creators = 0;
+    for result in results {
+        let (created, id, realm, fingerprint): (bool, String, String, String) =
+            serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+        creators += usize::from(created);
+        assert!(id == saved.device_id());
+        assert!(realm == saved.realm_name());
+        assert!(fingerprint == saved.cert_sha256_hex());
+    }
+    assert_eq!(creators, 1);
 }
 
 #[test]
 fn child_process_helper() {
-    if let Ok(dir) = std::env::var("HY_ID_DIR") {
+    if let Some(dir) = std::env::var_os("HY_ID_DIR") {
         let i = ServerIdentity::load_or_create(std::path::Path::new(&dir), &opts()).unwrap();
-        println!("ID={} {} {}", i.device_id(), i.realm_name(), i.cert_sha256_hex());
+        let result = std::env::var_os("HY_ID_RESULT").unwrap();
+        serde_json::to_writer(
+            std::fs::File::create_new(result).unwrap(),
+            &(
+                i.created,
+                i.device_id(),
+                i.realm_name(),
+                i.cert_sha256_hex(),
+            ),
+        )
+        .unwrap();
     }
 }
 
@@ -76,6 +123,29 @@ fn corrupt_state_is_an_error_and_left_untouched() {
     let err = ServerIdentity::load_or_create(d.path(), &opts()).unwrap_err();
     assert!(matches!(err, IdentityError::Corrupt { .. }), "{err}");
     assert_eq!(std::fs::read(&p).unwrap(), b"{ not json");
+}
+
+#[test]
+fn missing_certificate_does_not_recreate_identity() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    ServerIdentity::load_or_create(dir, &opts()).unwrap();
+    let record = dir.join("identity.json");
+    let key = dir.join("tls/key.pem");
+    let cert = dir.join("tls/cert.pem");
+    let original_record = std::fs::read(&record).unwrap();
+    let original_key = std::fs::read(&key).unwrap();
+    std::fs::remove_file(&cert).unwrap();
+
+    for result in [
+        ServerIdentity::load(dir),
+        ServerIdentity::load_or_create(dir, &opts()),
+    ] {
+        assert!(matches!(result, Err(IdentityError::Corrupt { .. })));
+    }
+    assert!(!cert.exists());
+    assert!(original_record == std::fs::read(record).unwrap());
+    assert!(original_key == std::fs::read(key).unwrap());
 }
 
 #[test]
