@@ -345,6 +345,7 @@ async fn handle_http(st: &Arc<ConnState>, headers: &[(String, String)], mut send
                         tx = st.cfg.tx_bps;
                     }
                     st.cc.set_brutal(tx);
+                    crate::congestion::perf::watch(&st.conn, "server");
                     tracing::info!(remote = %st.conn.remote_address(), id = %id, tx_bps = tx, "client authenticated");
                     st.sessions.add(&id, st.conn.clone());
                     let _ = st.id.set(id);

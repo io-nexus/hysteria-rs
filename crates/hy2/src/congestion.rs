@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(crate) mod perf;
+
 const SLOTS: usize = 5;
 const MIN_SAMPLES: u64 = 50;
 const MIN_ACK_RATE: f64 = 0.8;
@@ -48,6 +50,7 @@ impl ControllerFactory for Factory {
             slots: [Slot::default(); SLOTS],
             ack_rate: 1.0,
             epoch: now,
+            last_ack: None,
         })
     }
 }
@@ -68,6 +71,7 @@ struct Switch {
     slots: [Slot; SLOTS],
     ack_rate: f64,
     epoch: Instant,
+    last_ack: Option<(Instant, u64, bool)>,
 }
 
 impl Switch {
@@ -98,6 +102,9 @@ impl Controller for Switch {
         self.bbr.on_ack(now, sent, bytes, rtt.get())
     }
     fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, largest: Option<u64>) {
+        // PathStats doesn't expose flight size. Keep Quinn's post-ACK value,
+        // not the replacement credit used by BBR during recovery.
+        self.last_ack = Some((now, in_flight, app_limited));
         self.bbr.on_end_acks(now, in_flight, app_limited, largest)
     }
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
@@ -118,7 +125,10 @@ impl Controller for Switch {
         if self.rtt.is_zero() {
             return 10240;
         }
-        ((bps as f64 * self.rtt.as_secs_f64() * WINDOW_MULTIPLIER / self.ack_rate) as u64).max(self.mtu)
+        // Quinn blocks when flight + segment_size >= window. A floor of
+        // exactly one MTU stalls even an empty flight on low-BDP paths.
+        ((bps as f64 * self.rtt.as_secs_f64() * WINDOW_MULTIPLIER / self.ack_rate) as u64)
+            .max(self.mtu + 1)
     }
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(self.clone())
@@ -134,6 +144,23 @@ impl Controller for Switch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brutal_can_send_one_segment_on_a_sub_mtu_path() {
+        let handle = CongestionHandle::default();
+        handle.set_brutal(1_000_000);
+        let mut cc = Factory::new(handle)
+            .build(Instant::now(), 1200)
+            .into_any()
+            .downcast::<Switch>()
+            .unwrap();
+        cc.rtt = Duration::from_micros(100);
+        assert_eq!(cc.window(), 1201);
+        cc.on_mtu_update(1452);
+        assert_eq!(cc.window(), 1453);
+        cc.rtt = Duration::from_millis(240);
+        assert_eq!(cc.window(), 240_000);
+    }
 
     #[test]
     fn only_negotiated_brutal_tracks_packet_loss() {

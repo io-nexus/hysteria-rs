@@ -133,6 +133,7 @@ impl Client {
             tx
         };
         cc.set_brutal(tx);
+        crate::congestion::perf::watch(&conn, "client");
         Ok((conn, control, HandshakeInfo { udp_enabled: auth.udp_enabled, tx_bps: tx, server_addr: server }))
     }
 
